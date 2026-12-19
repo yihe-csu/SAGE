@@ -53,56 +53,35 @@ def compute_cosine_similarity_matrix(adata, use_rep='X_pca'):
     return cos_sim_mat
 
 def optimize_cut_adj_matrix(adata, threshold=0.2, min_neighbors=1):
+    """Prune weakest undirected edges while protecting both endpoints."""
+    if min_neighbors < 0:
+        raise ValueError("min_neighbors must be nonnegative.")
+    adj = adata.obsm["adj"].tocsr()
+    consensus = adata.obsm["consensus_freq"]
+    edges = sp.triu(adj, k=1).tocoo()
+    scores = np.asarray(consensus[edges.row, edges.col]).ravel()
+    degree = np.diff(adj.indptr).copy()
+    cut_spots = np.zeros(adj.shape[0], dtype=int)
+    retained = np.ones(edges.nnz, dtype=bool)
+    for idx in np.argsort(scores, kind="stable"):
+        if scores[idx] >= threshold:
+            break
+        i, j = edges.row[idx], edges.col[idx]
+        if degree[i] > min_neighbors and degree[j] > min_neighbors:
+            retained[idx] = False
+            degree[i] -= 1
+            degree[j] -= 1
+            cut_spots[[i, j]] = 1
 
-    adj_matrix = adata.obsm["adj"].copy()
-    pairwise_probabilities = adata.obsm["consensus_freq"].copy()
-    n = adj_matrix.shape[0]
-    
-    cut_spots = np.zeros(n, dtype=int)
-    
-    # Convert adjacency matrix to COO format
-    coo_adj = adj_matrix.tocoo()
-    
-    # Record removed edges
-    removed_edges = 0
-
-    # Iterate over each node
-    for i in range(n):
-        # Get current node's neighbors
-        neighbors = coo_adj.col[coo_adj.row == i]
-        if len(neighbors) <= min_neighbors:
-            continue  # Ensure basic connectivity, avoid removing too many neighbors
-
-        # Calculate co-occurrence probabilities with neighbors
-        neighbor_probs = pairwise_probabilities[i, neighbors]
-
-        # Find neighbors below threshold
-        low_prob_neighbors = neighbors[neighbor_probs < threshold]
-
-        # Ensure at least min_neighbors remain after removal
-        if len(neighbors) - len(low_prob_neighbors) < min_neighbors:
-            keep_count = min_neighbors - (len(neighbors) - len(low_prob_neighbors))
-            low_prob_neighbors = low_prob_neighbors[:-keep_count]
-
-        if len(low_prob_neighbors) > 0:
-            cut_spots[i] = 1
-
-        # Remove these edges
-        for j in low_prob_neighbors:
-            adj_matrix[i, j] = 0
-            adj_matrix[j, i] = 0  # Ensure symmetry
-            removed_edges += 1
-
-    # Ensure adjacency matrix remains sparse
-    adj_matrix.eliminate_zeros()
-    
-    # Record optimization info
-    optimization_info = {
-        "removed_edges": removed_edges,
-        "final_neighbors_per_node": np.array(adj_matrix.sum(axis=1)).flatten()
-    }
-
-    return adj_matrix, optimization_info, cut_spots
+    upper = sp.csr_matrix(
+        (edges.data[retained], (edges.row[retained], edges.col[retained])), shape=adj.shape
+    )
+    result = upper + upper.T + sp.diags(adj.diagonal(), format="csr")
+    result.eliminate_zeros()
+    return result, {
+        "removed_edges": int((~retained).sum()),
+        "final_neighbors_per_node": np.diff(result.indptr),
+    }, cut_spots
 
 
 ################# feature graph #################
@@ -214,13 +193,19 @@ def pre_cluster(adata, method="mclust", n_clusters=7, res=1, dims=25, radius=20,
 
 def topics_selection(adata, n_topics=10):
 
+    sc.pp.neighbors(
+        adata, use_rep="spatial", n_neighbors=min(7, adata.n_obs),
+        key_added="sage_spatial_neighbors", random_state=_seeds.DEFAULT_SEED,
+    )
     if 'genes_mri' not in adata.var.keys():
         print(">>> Start the genes_mri calculation ...")
         # Start timing
         start_time = time.time()
 
-        sc.pp.neighbors(adata, use_rep='spatial', n_neighbors=7)
-        genes_MRI = sc.metrics.morans_i(adata)
+        gene_vectors = adata.X.T
+        if sp.issparse(gene_vectors):
+            gene_vectors = gene_vectors.tocsr()
+        genes_MRI = sc.metrics.morans_i(adata.obsp['sage_spatial_neighbors_connectivities'], gene_vectors)
         adata.var["genes_mri"] = genes_MRI
 
         # End timing
@@ -334,8 +319,12 @@ def consensus_clustering(
     use_rep='X_pca', 
     dims=25, 
     radius=20, 
-    refinement=True
+    refinement=True,
+    *,
+    random_seed=None,
 ):
+    seed = _seeds.DEFAULT_SEED if random_seed is None else random_seed
+    consensus_seed = _seeds.CONSENSUS_SEED if random_seed is None else random_seed
     cluster_labels = []       # Store labels for DataFrame
     param_list = []           # Store each tested parameter value
 
@@ -349,22 +338,22 @@ def consensus_clustering(
 
     # Ensure neighbor graph is computed (Leiden only)
     if method == 'leiden':
-        sc.pp.neighbors(adata, use_rep=use_rep, n_neighbors=n_neighbors)
+        sc.pp.neighbors(adata, use_rep=use_rep, n_neighbors=n_neighbors, key_added='sage_consensus_neighbors', random_state=consensus_seed)
 
     print(f">>> Starting {method} clustering...")
 
     # Iterate through resolution or cluster number range
     for param in tqdm(params, desc=f"Running {method} clustering"):
         if method == 'leiden':
-            sc.tl.leiden(adata, resolution=param, random_state=_seeds.CONSENSUS_SEED)
+            sc.tl.leiden(adata, resolution=param, random_state=consensus_seed, neighbors_key='sage_consensus_neighbors')
             labels = adata.obs['leiden'].astype(int).values
         
         elif method == 'kmeans':
-            kmeans = KMeans(n_clusters=int(param), random_state=_seeds.CONSENSUS_SEED, n_init=10)
+            kmeans = KMeans(n_clusters=int(param), random_state=consensus_seed, n_init=10)
             labels = kmeans.fit_predict(adata.obsm[use_rep])
         
         elif method == 'mclust': 
-            mclust_R(adata, data=adata.obsm[use_rep][:, :dims], num_cluster=int(param), random_seed=_seeds.DEFAULT_SEED)
+            mclust_R(adata, data=adata.obsm[use_rep][:, :dims], num_cluster=int(param), random_seed=seed)
             labels = adata.obs['mclust'].to_numpy(dtype=int, copy=True)
         else:
             raise ValueError("Method must be 'leiden', 'kmeans', or 'mclust'.")
@@ -401,7 +390,7 @@ def consensus_clustering(
     print(">>> Performing final Leiden clustering on consensus matrix...")
     G = ig.Graph.Adjacency((pairwise_probabilities > 0).tolist())
     G.es['weight'] = pairwise_probabilities[pairwise_probabilities.nonzero()]
-    partition = leidenalg.find_partition(G, leidenalg.SurpriseVertexPartition, weights='weight')
+    partition = leidenalg.find_partition(G, leidenalg.SurpriseVertexPartition, weights='weight', seed=seed)
     print(">>> Consensus clustering completed.")
 
     con_domain = np.array(partition.membership)
@@ -419,6 +408,10 @@ def consensus_clustering(
 
     adata.obs["pre_domain"] = adata.obs["pre_domain"].astype("category")
     adata.obsm["consensus_freq"] = pairwise_probabilities
+    adata.uns["sage_consensus_config"] = {
+        "method": method, "parameters": params.tolist(), "use_rep": use_rep, "dims": dims,
+        "seed": seed, "run_seed": consensus_seed, "refinement": refinement,
+    }
 
     print(">>> adata.obs['pre_domain'] generated!")
     print(">>> adata.obsm['consensus_freq'] generated!")

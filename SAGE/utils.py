@@ -58,19 +58,19 @@ def clustering(adata, data, method='mclust', n_clusters=7, radius=50, res=1, ref
         print(f">>> Clustering completed using Kmeans with {n_clusters} clusters.")
         print(f">>> adata.obsm['domain'] & ['Kmeans'] generate!")
 
-    elif method == 'leiden':
-        if 'neighbors' not in adata.uns:
-            sc.pp.neighbors(adata, use_rep='emb_pca', n_neighbors=15)
-        sc.tl.leiden(adata, random_state=_seeds.DEFAULT_SEED, resolution=res)
-        adata.obs['domain'] = adata.obs['leiden']
-        print(f">>> Clustering completed using leiden with res : {res}")
-        print(f">>> adata.obsm['domain'] & ['leiden'] generate!")
-       
-    elif method == 'louvain':
-        sc.tl.louvain(adata, random_state=_seeds.DEFAULT_SEED, resolution=res)
-        adata.obs['domain'] = adata.obs['louvain']
-        print(f">>> Clustering completed using louvain with res : {res}")
-        print(f">>> adata.obsm['domain'] & ['louvain'] generate!")
+    elif method in {"leiden", "louvain"}:
+        if data.shape[0] != adata.n_obs or adata.n_obs < 2:
+            raise ValueError("Clustering requires an embedding aligned to at least two observations.")
+        adata.obsm["X_sage_cluster"] = data
+        sc.pp.neighbors(
+            adata, use_rep="X_sage_cluster", n_neighbors=min(15, adata.n_obs),
+            key_added="sage_cluster_neighbors", random_state=_seeds.DEFAULT_SEED,
+        )
+        getattr(sc.tl, method)(
+            adata, random_state=_seeds.DEFAULT_SEED, resolution=res,
+            neighbors_key="sage_cluster_neighbors",
+        )
+        adata.obs["domain"] = adata.obs[method]
 
     else:
         raise ValueError(f"Unsupported clustering method: {method}")
@@ -140,10 +140,14 @@ def calculate_MRI_for_topics(adata):
     W = adata.obsm["W_nmf"]  # Topic matrix (spots × topics)
     
     # Build adjacency matrix
-    sc.pp.neighbors(adata, use_rep='spatial', n_neighbors=7)
 
+    if "sage_spatial_neighbors_connectivities" not in adata.obsp:
+        sc.pp.neighbors(
+            adata, use_rep="spatial", n_neighbors=min(7, adata.n_obs),
+            key_added="sage_spatial_neighbors", random_state=_seeds.DEFAULT_SEED,
+        )
     # Calculate Moran's I for each topic
-    topics_MRI = sc.metrics.morans_i(adata, obsm="W_nmf")
+    topics_MRI = sc.metrics.morans_i(adata.obsp["sage_spatial_neighbors_connectivities"], W.T)
 
     # Store Moran's I value for each topic
     topic_mri_list = []
@@ -532,7 +536,7 @@ def select_SVGs(adata, percentile_genes, sorted_rank_matrix):
     # Store H_zscore in adata.varm
     adata.varm['H_zscore'] = H_zscore
 
-    return Svgs_set
+    return set(Svgs_dict)
 
 def select_no_SVGs(adata, percentile_genes, sorted_rank_matrix):
 
@@ -583,7 +587,7 @@ def select_no_SVGs(adata, percentile_genes, sorted_rank_matrix):
     # Add it as a new column in adata.var
     adata.var["no_svgs_rank"] = no_svgs_rank_column
 
-    return no_svgs
+    return set(no_Svgs_dict)
 
 def compute_gene_rank_sums(adata, combined_genes, sorted_rank_matrix):
 

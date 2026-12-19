@@ -38,6 +38,9 @@ class SAGE():
         random_seed=_seeds.DEFAULT_SEED,
         lamda1=10,
         lamda2=1,
+        *,
+        swav_weight=0.0,
+        max_grad_norm=2.0,
     ):
         if "pre_domain" not in adata.obs:
             raise ValueError("Missing adata.obs['pre_domain']. Run consensus_clustering first.")
@@ -54,7 +57,11 @@ class SAGE():
         self.random_seed = random_seed
         self.lamda1 = lamda1
         self.lamda2 = lamda2
-        self.n_clusters = len(adata.obs["pre_domain"].unique())
+        if swav_weight < 0 or (max_grad_norm is not None and max_grad_norm <= 0):
+            raise ValueError("swav_weight must be nonnegative and max_grad_norm positive or None.")
+        self.swav_weight = swav_weight
+        self.max_grad_norm = max_grad_norm
+        self.n_clusters = adata.obs["pre_domain"].nunique()
         fix_seed(self.random_seed)
 
         # Initialize model, loss function, and optimizer
@@ -108,8 +115,10 @@ class SAGE():
             self.model = SAGE_model(self.dim_input, self.dim_hid, self.dim_output, dropout=0.0).to(self.device)
         if self.optimizer is None:
             self.optimizer = torch.optim.Adam(self.model.parameters(), self.learning_rate, weight_decay=self.weight_decay)
-        if self.swav_loss is None:
-            self.swav_loss = SwAVLoss(n_clusters=self.n_clusters)
+        if epochs_t < 1:
+            raise ValueError("epochs must be positive.")
+        if self.swav_weight and self.swav_loss is None:
+            self.swav_loss = SwAVLoss(n_clusters=self.n_clusters, random_seed=self.random_seed)
         print(">>> SAGE model construction completed, training begins.")
 
         self.model.train()
@@ -117,12 +126,12 @@ class SAGE():
         for epoch in epoch_bar:
             results = self.model(self.features, self.adj_edge_index, self.adj_feat_edge_index, self.adj_combine_index)
 
-            self.loss_KL = self.swav_loss(
-                results['emb_latent_coord'],
-                results['emb_latent_feat'],
-                results['emb_latent_att'],
-                epoch=epoch
-            )
+            self.loss_KL = self.features.new_zeros(())
+            if self.swav_loss is not None and self.swav_weight:
+                self.loss_KL = self.swav_loss(
+                    results["emb_latent_coord"], results["emb_latent_feat"],
+                    results["emb_latent_att"], epoch=epoch,
+                )
 
             self.loss_att = self.model.calc_attn_reg(results)
             self.graph_loss = self.model.calc_graph_loss(
@@ -139,15 +148,16 @@ class SAGE():
             loss = (
                 weights['recon'] * ((self.loss_recon_coord + self.loss_recon_feat + self.loss_recon_att) / 3) +
                 weights['graph'] * self.graph_loss +
-                weights['kl'] * self.loss_KL +
+                self.swav_weight * weights['kl'] * self.loss_KL +
                 weights['att'] * self.loss_att
             )
 
-            # Gradient clipping (prevent KL loss gradient explosion)
-            torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=2.0)
-
-            self.optimizer.zero_grad()
+            self.optimizer.zero_grad(set_to_none=True)
             loss.backward()
+            if self.max_grad_norm is not None:
+                self.last_grad_norm = torch.nn.utils.clip_grad_norm_(
+                    self.model.parameters(), max_norm=self.max_grad_norm, error_if_nonfinite=True
+                )
             self.optimizer.step()
             epoch_bar.set_postfix(loss=f"{loss.item():.4f}")
 

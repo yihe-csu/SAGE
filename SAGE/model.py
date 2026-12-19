@@ -151,90 +151,64 @@ class SAGE_model(nn.Module):
         alpha = results['alpha']
         return torch.mean((alpha - 0.5)**2)  # Force balance between two views
 
-def sinkhorn_knopp(
-    Q,                  # Input matrix [n, m]
-    n_iters=10,         # Maximum number of iterations
-    epsilon=1e-3,       # Convergence threshold
-):
-
-    assert Q.min() >= 0, "Input matrix must be non-negative"
-    
+def _balanced_assignments(log_scores, n_iters):
+    """Balance cluster mass to N/K while returning probability rows."""
+    n, k = log_scores.shape
+    log_total = log_scores.new_tensor(n / k).log()
     for _ in range(n_iters):
-        # Row normalization (ensure row sum is 1)
-        Q_row = Q / (Q.sum(dim=1, keepdim=True) + 1e-8)
-        
-        # Column normalization (ensure column sum is 1)
-        Q = Q_row / (Q_row.sum(dim=0, keepdim=True) + 1e-8)
-        
-        # Calculate error
-        row_error = torch.abs(Q.sum(dim=1) - 1).mean()
-        col_error = torch.abs(Q.sum(dim=0) - 1).mean()
-        error = (row_error + col_error).item()
-            
-        # Check convergence
-        if error < epsilon:
-            break
+        log_scores = log_scores + (
+            log_total - torch.logsumexp(log_scores, dim=0, keepdim=True)
+        )
+        log_scores = log_scores - torch.logsumexp(log_scores, dim=1, keepdim=True)
+    return log_scores.exp()
 
-    return Q
 
-class SwAVLoss(torch.nn.Module):
-    def __init__(self, n_clusters=10, epsilon=0.05, n_iters=10, update_interval=10):
-        super(SwAVLoss, self).__init__()
+def sinkhorn_knopp(Q, n_iters=10, epsilon=1e-3):
+    """Balance a nonnegative assignment matrix (epsilon is kept for API compatibility)."""
+    if Q.ndim != 2 or min(Q.shape) == 0 or n_iters < 1:
+        raise ValueError("Expected a nonempty 2-D assignment matrix and n_iters >= 1.")
+    if not torch.isfinite(Q).all() or (Q < 0).any():
+        raise ValueError("Assignments must be finite and nonnegative.")
+    Q = Q.float()
+    return _balanced_assignments(Q.clamp_min(torch.finfo(Q.dtype).tiny).log(), n_iters)
+
+
+class SwAVLoss(nn.Module):
+    def __init__(
+        self, n_clusters=10, epsilon=0.05, n_iters=10, update_interval=10, *, random_seed=_seeds.DEFAULT_SEED
+    ):
+        super().__init__()
+        if min(n_clusters, n_iters, update_interval) < 1 or epsilon <= 0:
+            raise ValueError("SwAV needs positive clusters, iterations, update interval, and temperature.")
         self.n_clusters = n_clusters
-        self.epsilon = epsilon
+        self.temperature = epsilon
         self.n_iters = n_iters
-        self.update_interval = update_interval  # Update cluster centers every n epochs
-        self.kmeans = None  # Clustering model
-        self.current_epoch = 0  # Current training epoch
+        self.update_interval = update_interval
+        self.random_seed = random_seed
+        self.current_epoch = 0
+        self.kmeans = None
+        self.register_buffer("centers", None, persistent=False)
 
+    @torch.no_grad()
     def fit_kmeans(self, z):
+        self.kmeans = KMeans(n_clusters=self.n_clusters, n_init=3, random_state=self.random_seed)
+        self.kmeans.fit(z.detach().float().cpu().numpy())
+        self.centers = torch.as_tensor(self.kmeans.cluster_centers_, device=z.device)
 
-        # Convert input tensor z to numpy array for K-means
-        z_np = z.detach().cpu().numpy()
-
-        # Perform K-means clustering to get cluster centers
-        self.kmeans = KMeans(n_clusters=self.n_clusters, init='k-means++', n_init=50, random_state=_seeds.DEFAULT_SEED)
-        self.kmeans.fit(z_np)  # Train K-means clustering
-        # print(f"Cluster centers: {self.kmeans.cluster_centers_}")
-    
     def _should_update_clusters(self, epoch):
- 
-        # Update if epoch meets interval or if cluster centers have not been trained
-        return (epoch % self.update_interval == 0) or (self.kmeans is None)
-    
+        return self.centers is None or (epoch is not None and epoch % self.update_interval == 0)
 
     def forward(self, z1, z2, z3, epoch=None):
-  
-        if self.kmeans is None:
-            # If K-means clustering has not been trained, train once
-            self.fit_kmeans(z3)  
-
-        # Use trained cluster centers to generate cluster assignments
-        Q1 = self._get_cluster_assignments(z1)
-        Q2 = self._get_cluster_assignments(z2)
-
-        # Normalize cluster assignments
-        Q1 = sinkhorn_knopp(Q1, n_iters=self.n_iters, epsilon=self.epsilon)
-        Q2 = sinkhorn_knopp(Q2, n_iters=self.n_iters, epsilon=self.epsilon)
-
-        # Swap assignments and compute KL divergence
-        loss = F.kl_div(Q1.log(), Q2, reduction='batchmean') + \
-               F.kl_div(Q2.log(), Q1, reduction='batchmean')
-        
-        # Update current epoch
+        if self._should_update_clusters(epoch):
+            self.fit_kmeans(z3)
+        logits1 = -torch.cdist(z1.float(), self.centers) / self.temperature
+        logits2 = -torch.cdist(z2.float(), self.centers) / self.temperature
+        with torch.no_grad():
+            targets1 = _balanced_assignments(logits1, self.n_iters)
+            targets2 = _balanced_assignments(logits2, self.n_iters)
         if epoch is not None:
             self.current_epoch = epoch
-        return loss
-
-    def _get_cluster_assignments(self, z):
-
-        # Convert input tensor z to numpy array for distance calculation
-        z_np = z.detach().cpu().numpy()
-
-        # Compute distance from each sample to cluster centers
-        distances = self.kmeans.transform(z_np)  # (batch_size, n_clusters)
-
-        # Convert distances to probability distribution (softmax)
-        Q = torch.tensor(distances, dtype=torch.float32, device=z.device)
-        Q = F.softmax(-Q / self.epsilon, dim=-1)  # Softmax probability of negative distance
-        return Q
+        return 0.5 * (
+            F.kl_div(F.log_softmax(logits1, dim=1), targets2, reduction="batchmean")
+            + F.kl_div(F.log_softmax(logits2, dim=1), targets1, reduction="batchmean")
+        )
