@@ -57,12 +57,33 @@ class RuntimeTests(unittest.TestCase):
             expected = torch.tensor(graph.toarray(), dtype=torch.float32).nonzero().t()
             self.assertTrue(torch.equal(edges, expected))
 
+    def test_sparse_graph_loss_matches_dense_value_and_gradient(self):
+        a = example()
+        # A view with an isolated node, signed edges and a pre-existing self-loop.
+        a.obsm["adj_opt"] = sp.csr_matrix(
+            ([2., -1., 3., 4.], ([0, 0, 1, 2], [0, 1, 0, 1])), shape=(24, 24)
+        )
+        trainer = SAGE.SAGE(a)
+        net = SAGE.SAGE_model(trainer.dim_input, trainer.dim_hid, trainer.dim_output)
+        for dense_adj, edges in ((trainer.adj, trainer._coord_loss_edges),
+                                 (trainer.adj_feat, trainer._feat_loss_edges)):
+            self.assertTrue(torch.equal((dense_adj > 0).nonzero().T, edges))
+        z = torch.randn((a.n_obs, trainer.dim_output), requires_grad=True)
+        outputs = {"emb_latent_att": z}
+        dense = net.calc_graph_loss(outputs, trainer.adj, trainer.adj_feat)
+        sparse = net.calc_graph_loss(
+            outputs, trainer._coord_loss_edges, trainer._feat_loss_edges, edge_index=True
+        )
+        torch.testing.assert_close(sparse, dense)
+        torch.testing.assert_close(torch.autograd.grad(sparse, z)[0], torch.autograd.grad(dense, z)[0])
+
     def test_single_eval(self):
         m = SAGE.SAGE(example(), epochs=1)
         m.model = SAGE.SAGE_model(m.dim_input, m.dim_hid, m.dim_output)
         with patch.object(m.model, "forward", wraps=m.model.forward) as forward:
             out = m.train()
             self.assertEqual(forward.call_count, 2)
+        self.assertTrue({"adj", "adj_feat", "graph_neigh"}.isdisjoint(vars(m)))
         for key in ("emb_rec_coord", "emb_rec_feat", "emb_rec_att", "emb_latent_coord",
                     "emb_latent_feat", "emb_latent_att", "alpha"):
             self.assertTrue(np.isfinite(out.obsm[key]).all())

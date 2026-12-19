@@ -278,7 +278,7 @@ def get_feature(adata):
 
     adata.obsm['feat'] = feat
 
-def normalize_adj(adj):
+def normalize_adj(adj, *, sparse=False):
     """Symmetrically normalize adjacency matrix."""
     adj = sp.coo_matrix(adj)
     rowsum = np.array(adj.sum(1)).flatten()
@@ -290,12 +290,12 @@ def normalize_adj(adj):
 
     d_mat_inv_sqrt = sp.diags(d_inv_sqrt)
     adj_normalized = d_mat_inv_sqrt.dot(adj).dot(d_mat_inv_sqrt)
-    return adj_normalized.toarray()
+    return adj_normalized if sparse else adj_normalized.toarray()
 
-def preprocess_adj(adj):
-    """Preprocessing of adjacency matrix for simple GCN model and conversion to tuple representation."""
-    adj_normalized = normalize_adj(adj) + np.eye(adj.shape[0])
-    return adj_normalized 
+def preprocess_adj(adj, *, sparse=False):
+    """Normalize the adjacency and add identity, optionally keeping it sparse."""
+    adj_normalized = normalize_adj(adj, sparse=True) + sp.eye(adj.shape[0])
+    return adj_normalized if sparse else adj_normalized.toarray()
 
 def sparse_mx_to_torch_sparse_tensor(sparse_mx):
     """Convert a scipy sparse matrix to a torch sparse tensor."""

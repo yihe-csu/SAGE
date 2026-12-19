@@ -1,4 +1,5 @@
 from . import _seeds
+from functools import cached_property
 import torch
 import numpy as np
 import torch.nn.functional as F
@@ -15,6 +16,13 @@ def _edge_index(adj, device):
     csr.sort_indices()
     rows, cols = csr.astype(np.float32, copy=False).nonzero()
     return torch.as_tensor(np.stack((rows, cols)), dtype=torch.long, device=device)
+
+
+def _positive_loss_edges(adj, device):
+    """Return the pairs selected by the legacy float32 normalized-adjacency mask."""
+    normalized = preprocess_adj(adj, sparse=True).astype(np.float32)
+    normalized.data[~(normalized.data > 0)] = 0
+    return _edge_index(normalized, device)
 
 
 class SAGE():
@@ -35,7 +43,7 @@ class SAGE():
             raise ValueError("Missing adata.obs['pre_domain']. Run consensus_clustering first.")
         if "feat" not in adata.obsm and "HSG" not in adata.var:
             raise ValueError("Provide adata.obsm['feat'] or run genes_selection first.")
-        for key in ("adj_opt", "adj_feat", "graph_neigh"):
+        for key in ("adj_opt", "adj_feat"):
             if key not in adata.obsm or adata.obsm[key].shape != (adata.n_obs, adata.n_obs):
                 raise ValueError(f"Expected square adata.obsm[{key!r}]. Run optimize_graph_topology first.")
         self.adata = adata.copy()
@@ -64,22 +72,34 @@ class SAGE():
             get_feature(self.adata)
 
         self.features = torch.FloatTensor(self.adata.obsm['feat'].copy()).to(self.device)
-        self.adj = self.adata.obsm['adj_opt']
-        self.adj_feat = self.adata.obsm['adj_feat']
-        self.adj_combine = self.adj + self.adj_feat
-        self.adj_edge_index = _edge_index(self.adj, device)
-        self.adj_feat_edge_index = _edge_index(self.adj_feat, device)
+        coord = self.adata.obsm['adj_opt']
+        feat = self.adata.obsm['adj_feat']
+        self.adj_combine = coord + feat
+        self.adj_edge_index = _edge_index(coord, device)
+        self.adj_feat_edge_index = _edge_index(feat, device)
         self.adj_combine_index = _edge_index(self.adj_combine, device)
-        self.graph_neigh = torch.FloatTensor(self.adata.obsm['graph_neigh'].copy() + np.eye(self.adj.shape[0])).to(self.device)
+        self._coord_loss_edges = _positive_loss_edges(coord, device)
+        self._feat_loss_edges = _positive_loss_edges(feat, device)
 
         self.dim_input = self.features.shape[1]
         self.dim_hid = dim_hid
         self.dim_output = dim_output
 
-        self.adj = preprocess_adj(self.adj)
-        self.adj = torch.FloatTensor(self.adj).to(self.device)
-        self.adj_feat = preprocess_adj(self.adj_feat)
-        self.adj_feat = torch.FloatTensor(self.adj_feat).to(self.device)
+    @cached_property
+    def adj(self):
+        """Legacy dense normalized coordinate adjacency, materialized on access."""
+        return torch.as_tensor(preprocess_adj(self.adata.obsm['adj_opt']), dtype=torch.float32, device=self.device)
+
+    @cached_property
+    def adj_feat(self):
+        """Legacy dense normalized feature adjacency, materialized on access."""
+        return torch.as_tensor(preprocess_adj(self.adata.obsm['adj_feat']), dtype=torch.float32, device=self.device)
+
+    @cached_property
+    def graph_neigh(self):
+        """Legacy dense spatial adjacency with self-loops, materialized on access."""
+        neighbors = self.adata.obsm['graph_neigh']
+        return torch.as_tensor(neighbors + np.eye(neighbors.shape[0]), dtype=torch.float32, device=self.device)
 
     def train(self, epochs_t=None):
         if epochs_t is None:
@@ -105,7 +125,9 @@ class SAGE():
             )
 
             self.loss_att = self.model.calc_attn_reg(results)
-            self.graph_loss = self.model.calc_graph_loss(results, self.adj, self.adj_feat)
+            self.graph_loss = self.model.calc_graph_loss(
+                results, self._coord_loss_edges, self._feat_loss_edges, edge_index=True
+            )
             self.loss_recon_coord = F.mse_loss(self.features, results['emb_recon_coord'])
             self.loss_recon_feat = F.mse_loss(self.features, results['emb_recon_feat'])
             self.loss_recon_att = F.mse_loss(self.features, results['emb_recon_att'])

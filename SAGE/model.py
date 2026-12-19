@@ -130,24 +130,22 @@ class SAGE_model(nn.Module):
 
         return loss
 
-    def calc_graph_loss(self, results, adj_coord, adj_feat):
-
+    def calc_graph_loss(self, results, adj_coord, adj_feat, *, edge_index=False):
+        """Compute the weighted positive-edge BCE for the two graph views."""
         z = results['emb_latent_att']
-        sim_matrix = torch.sigmoid(torch.mm(z, z.T))
-        
-        # Coordinate graph structure preservation
-        loss_coord = F.binary_cross_entropy(
-            sim_matrix[adj_coord > 0], 
-            torch.ones_like(sim_matrix[adj_coord > 0]))
-        
-        # Feature graph false edge penalty
-        loss_feat = F.binary_cross_entropy(
-            sim_matrix[adj_feat > 0], 
-            torch.ones_like(sim_matrix[adj_feat > 0]))
-        
-        return 0.3*loss_coord + 0.7*loss_feat
-        
-    
+        if edge_index:
+            coord_src, coord_dst = adj_coord
+            feat_src, feat_dst = adj_feat
+            coord_prob = torch.sigmoid((z[coord_src] * z[coord_dst]).sum(dim=1))
+            feat_prob = torch.sigmoid((z[feat_src] * z[feat_dst]).sum(dim=1))
+        else:
+            sim_matrix = torch.sigmoid(torch.mm(z, z.T))
+            coord_prob = sim_matrix[adj_coord > 0]
+            feat_prob = sim_matrix[adj_feat > 0]
+        loss_coord = F.binary_cross_entropy(coord_prob, torch.ones_like(coord_prob))
+        loss_feat = F.binary_cross_entropy(feat_prob, torch.ones_like(feat_prob))
+        return 0.3 * loss_coord + 0.7 * loss_feat
+
     def calc_attn_reg(self, results):
 
         alpha = results['alpha']
