@@ -26,13 +26,16 @@ def mclust_R(adata, data, num_cluster, modelNames='EEE', random_seed=_seeds.DEFA
     np.random.seed(random_seed)
 
     robjects.r.library("mclust")
-    rpy2.robjects.numpy2ri.activate()
     r_random_seed = robjects.r['set.seed']
     r_random_seed(random_seed)
-    rmclust = robjects.r['Mclust']
+    # Bind the R matrix to a symbol before Mclust inspects its input expression.
+    rmclust = robjects.r(
+        "function(data, G, modelNames) mclust::Mclust(data, G = G, modelNames = modelNames)"
+    )
     
-    res = rmclust(rpy2.robjects.numpy2ri.numpy2rpy(data), num_cluster, modelNames)
-    mclust_res = np.array(res[-2])
+    r_data = rpy2.robjects.numpy2ri.converter.py2rpy(np.asarray(data))
+    res = rmclust(r_data, num_cluster, modelNames)
+    mclust_res = np.array(res.rx2("classification"))
 
     adata.obs['mclust'] = mclust_res
     adata.obs['mclust'] = adata.obs['mclust'].astype('int')
