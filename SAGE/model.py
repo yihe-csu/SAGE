@@ -1,11 +1,8 @@
+from . import _seeds
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.nn.parameter import Parameter
-from torch_geometric.nn import GCNConv
-import torch
-import torch.nn as nn
-import torch.nn.functional as F
 from torch_geometric.nn import GCNConv
 from sklearn.cluster import KMeans
 
@@ -198,7 +195,7 @@ class SwAVLoss(torch.nn.Module):
         z_np = z.detach().cpu().numpy()
 
         # Perform K-means clustering to get cluster centers
-        self.kmeans = KMeans(n_clusters=self.n_clusters, init='k-means++', n_init=50, random_state=42)
+        self.kmeans = KMeans(n_clusters=self.n_clusters, init='k-means++', n_init=50, random_state=_seeds.DEFAULT_SEED)
         self.kmeans.fit(z_np)  # Train K-means clustering
         # print(f"Cluster centers: {self.kmeans.cluster_centers_}")
     

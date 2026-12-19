@@ -7,18 +7,21 @@ from sklearn import metrics
 import matplotlib.pyplot as plt
 import scanpy as sc
 import importlib
+from pathlib import Path
+
+# Set R_HOME before launching Python if R is not auto-detected.
+repo_root = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(repo_root))
+base_path = os.environ.get("SAGE_BASE_PATH", str(repo_root))
+
 import SAGE
-sys.path.append(os.path.abspath("C://Users//heyi//Desktop/code_iteration/SAGE-main/"))
 print(SAGE.__version__)
 print(SAGE.__author__)
 print(SAGE.__email__)
 
 # Run device, by default, the package is implemented on 'cpu'. We recommend using GPU.
 device = torch.device('cuda:0' if torch.cuda.is_available() else 'cpu')
-# the location of R, which is necessary for mclust algorithm. Please replace the path below with local R installation path
-os.environ['R_HOME'] = 'E:\\R-4.4.1'
 
-base_path = "C:/Users/heyi/Desktop/code_iteration/SAGE-main/"
 Dataset = "Mouse_Brain_Merge"
 
 file_fold = f'{base_path}/Dataset/{Dataset}/'

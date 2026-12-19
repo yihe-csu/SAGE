@@ -1,3 +1,4 @@
+from . import _seeds
 import os
 import torch
 import random
@@ -189,7 +190,7 @@ def pre_cluster(adata, method="mclust", n_clusters=7, res=1, dims=25, radius=20,
         hvg_bool = adata.var['highly_variable']
         hvg_genes = adata.var_names[hvg_bool].tolist()
 
-        pca = PCA(n_components=dims, random_state=42) 
+        pca = PCA(n_components=dims, random_state=_seeds.DEFAULT_SEED)
         embedding = pca.fit_transform(adata[:, hvg_genes].X)
         adata.obsm['X_pca'] = embedding
 
@@ -229,7 +230,7 @@ def topics_selection(adata, n_topics=10):
         print(f">>> adata.var['genes_mri'] generated!")
 
     print(">>> Step1: Starting NMF calculation...")
-    adata = utils.perform_nmf(adata, n_topics=n_topics, random_state=42, max_iter=500)
+    adata = utils.perform_nmf(adata, n_topics=n_topics, random_state=_seeds.DEFAULT_SEED, max_iter=500)
 
     print(">>> Step2: Filtering based on Topics Moran's I values...")
     adata, topic_mri_list = utils.calculate_MRI_for_topics(adata)
@@ -313,7 +314,6 @@ def preprocess_adj_sparse(adj):
     return sparse_mx_to_torch_sparse_tensor(adj_normalized)    
 
 def fix_seed(seed):
-    os.environ['PYTHONHASHSEED'] = str(seed)
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
@@ -336,12 +336,17 @@ def consensus_clustering(
     radius=20, 
     refinement=True
 ):
-    all_clusters = []         # Store all clustering results
     cluster_labels = []       # Store labels for DataFrame
     param_list = []           # Store each tested parameter value
 
     start_time = time.time()
     
+    if method != "leiden" and use_rep not in adata.obsm:
+        raise ValueError(f"Missing adata.obsm[{use_rep!r}] for consensus clustering")
+    params = np.arange(*resolution_range)
+    if not params.size:
+        raise ValueError("resolution_range must contain at least one value")
+
     # Ensure neighbor graph is computed (Leiden only)
     if method == 'leiden':
         sc.pp.neighbors(adata, use_rep=use_rep, n_neighbors=n_neighbors)
@@ -349,22 +354,21 @@ def consensus_clustering(
     print(f">>> Starting {method} clustering...")
 
     # Iterate through resolution or cluster number range
-    for param in tqdm(np.arange(*resolution_range), desc=f"Running {method} clustering"):
+    for param in tqdm(params, desc=f"Running {method} clustering"):
         if method == 'leiden':
-            sc.tl.leiden(adata, resolution=param, random_state=0)
+            sc.tl.leiden(adata, resolution=param, random_state=_seeds.CONSENSUS_SEED)
             labels = adata.obs['leiden'].astype(int).values
         
         elif method == 'kmeans':
-            kmeans = KMeans(n_clusters=int(param), random_state=0, n_init=10)
+            kmeans = KMeans(n_clusters=int(param), random_state=_seeds.CONSENSUS_SEED, n_init=10)
             labels = kmeans.fit_predict(adata.obsm[use_rep])
         
         elif method == 'mclust': 
-            mclust_R(adata, data=adata.obsm[use_rep][:, :dims], num_cluster=int(param), random_seed=42)
+            mclust_R(adata, data=adata.obsm[use_rep][:, :dims], num_cluster=int(param), random_seed=_seeds.DEFAULT_SEED)
             labels = adata.obs['mclust'].to_numpy(dtype=int, copy=True)
         else:
             raise ValueError("Method must be 'leiden', 'kmeans', or 'mclust'.")
 
-        all_clusters.append(labels)
         cluster_labels.append(labels)
         param_list.append(param)
 
@@ -380,15 +384,15 @@ def consensus_clustering(
     # Compute consensus matrix
     print(">>> Computing consensus matrix...")
     start_time = time.time()
-    num_objects = len(all_clusters[0])
+    num_objects = len(cluster_labels[0])
     similarity_matrix = np.zeros((num_objects, num_objects), dtype=int)
 
-    for labels in all_clusters:
+    for labels in cluster_labels:
         labels = np.array(labels)
         bool_matrix = labels[:, None] == labels
         similarity_matrix += bool_matrix
 
-    pairwise_probabilities = similarity_matrix / len(all_clusters)
+    pairwise_probabilities = similarity_matrix / len(cluster_labels)
     np.fill_diagonal(pairwise_probabilities, 0)
 
     print(f">>> Consensus matrix computed. Time elapsed: {time.time() - start_time:.2f} seconds")

@@ -1,3 +1,4 @@
+from . import _seeds
 import numpy as np
 import pandas as pd
 import scipy.sparse as sp
@@ -17,7 +18,7 @@ import time
 import os
 import re
 
-def mclust_R(adata, data, num_cluster, modelNames='EEE', random_seed=42):
+def mclust_R(adata, data, num_cluster, modelNames='EEE', random_seed=_seeds.DEFAULT_SEED):
     """
     Clustering using the mclust algorithm.
     The parameters are the same as those in the R package mclust.
@@ -41,13 +42,13 @@ def mclust_R(adata, data, num_cluster, modelNames='EEE', random_seed=42):
 def clustering(adata, data, method='mclust', n_clusters=7, radius=50, res=1, refinement=False):
 
     if method == 'mclust':
-        adata = mclust_R(adata, data=data, num_cluster=n_clusters, random_seed=42)
+        adata = mclust_R(adata, data=data, num_cluster=n_clusters, random_seed=_seeds.DEFAULT_SEED)
         adata.obs['domain'] = adata.obs['mclust']
         print(f">>> Clustering completed using mclust with {n_clusters} clusters.")
         print(f">>> adata.obsm['domain'] & ['mclust'] generate!")
 
     elif method == 'kmeans':
-        Kmeans = KMeans(n_clusters=n_clusters, random_state=42, n_init=10)
+        Kmeans = KMeans(n_clusters=n_clusters, random_state=_seeds.DEFAULT_SEED, n_init=10)
         cluster_labels = Kmeans.fit_predict(data)
         adata.obs['Kmeans'] = cluster_labels
         adata.obs['domain'] = adata.obs['Kmeans']
@@ -57,20 +58,26 @@ def clustering(adata, data, method='mclust', n_clusters=7, radius=50, res=1, ref
     elif method == 'leiden':
         if 'neighbors' not in adata.uns:
             sc.pp.neighbors(adata, use_rep='emb_pca', n_neighbors=15)
-        sc.tl.leiden(adata, random_state=42, resolution=res)
+        sc.tl.leiden(adata, random_state=_seeds.DEFAULT_SEED, resolution=res)
         adata.obs['domain'] = adata.obs['leiden']
         print(f">>> Clustering completed using leiden with res : {res}")
         print(f">>> adata.obsm['domain'] & ['leiden'] generate!")
        
     elif method == 'louvain':
-        sc.tl.louvain(adata, random_state=42, resolution=res)
+        sc.tl.louvain(adata, random_state=_seeds.DEFAULT_SEED, resolution=res)
         adata.obs['domain'] = adata.obs['louvain']
         print(f">>> Clustering completed using louvain with res : {res}")
         print(f">>> adata.obsm['domain'] & ['louvain'] generate!")
 
-    if refinement:  
+    else:
+        raise ValueError(f"Unsupported clustering method: {method}")
+
+    if refinement:
         new_type = refine_label(adata, radius, key='domain')
         adata.obs['domain'] = new_type
+
+    return adata
+
 
 def refine_label(adata, radius=50, key='label'):
     n_neigh = radius
@@ -97,7 +104,7 @@ def refine_label(adata, radius=50, key='label'):
     
     return new_type
 
-def perform_nmf(adata, n_topics=20, random_state=42, max_iter=500):
+def perform_nmf(adata, n_topics=20, random_state=_seeds.DEFAULT_SEED, max_iter=500):
 
     # Start timing
     start_time = time.time()
@@ -190,7 +197,7 @@ def fit_rf_and_extract_importance(adata):
     y = adata.obs["pre_domain"]
 
     # Fit random forest model
-    model = RandomForestClassifier(n_estimators=100, random_state=42)
+    model = RandomForestClassifier(n_estimators=100, random_state=_seeds.DEFAULT_SEED)
     model.fit(W_filtered, y)
     
     # Get feature importance
@@ -427,7 +434,8 @@ def filter_genes_by_mri(adata, Svgs_dict, mri_percentile=25, reverse=True):
     num_to_remove = int(len(sorted_genes_by_mri) * mri_percentile / 100)
     
     # Get genes to keep (exclude the lowest 25% MRI genes)
-    genes_to_keep = {gene: rank_sum for gene, rank_sum in Svgs_dict.items() if gene in dict(sorted_genes_by_mri[num_to_remove:])}
+    retained = dict(sorted_genes_by_mri[num_to_remove:])
+    genes_to_keep = {gene: rank_sum for gene, rank_sum in Svgs_dict.items() if gene in retained}
     
     return genes_to_keep
 
@@ -513,7 +521,7 @@ def select_SVGs(adata, percentile_genes, sorted_rank_matrix):
         
         Svgs_set.update(adata.var_names[selected_genes])
 
-    Svgs_dict = compute_gene_rank_sums(adata, Svgs_set, sorted_rank_matrix, reverse=False)
+    Svgs_dict = compute_gene_rank_sums(adata, Svgs_set, sorted_rank_matrix)
     Svgs_dict = filter_genes_by_mri(adata, Svgs_dict, mri_percentile=25, reverse=False)
 
     # Store in adata.var
@@ -562,7 +570,7 @@ def select_no_SVGs(adata, percentile_genes, sorted_rank_matrix):
         if is_valid:
             no_svgs.add(gene)
     
-    no_Svgs_dict = compute_gene_rank_sums(adata, no_svgs, sorted_rank_matrix, reverse=True)
+    no_Svgs_dict = compute_gene_rank_sums(adata, no_svgs, sorted_rank_matrix)
 
     no_Svgs_dict = filter_genes_by_mri(adata, no_Svgs_dict, mri_percentile=20, reverse=True)
 
@@ -863,7 +871,7 @@ def compute_umap_marker_genes(
     n_neighbors=15,
     method="umap",
     min_dist=0.1, 
-    random_state=42, 
+    random_state=_seeds.DEFAULT_SEED,
     n_genes=None,  # Number of genes selected for each topic, default None
     topics_list=None  # Topics to plot, default None (all topics)
 ):
@@ -930,7 +938,7 @@ def analyze_topics_and_umap(
     n_neighbors=15,
     embedding_method="umap",  # Can choose "umap" or "tsne"
     min_dist=0.1, 
-    random_state=42, 
+    random_state=_seeds.DEFAULT_SEED,
     n_genes=None,  
     topics_list=None  # Can be int or List
 ):

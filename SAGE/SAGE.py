@@ -1,10 +1,20 @@
+from . import _seeds
 import torch
 import numpy as np
 import torch.nn.functional as F
 import scanpy as sc
 from tqdm import tqdm
-from .preprocess import preprocess_adj, get_feature, fix_seed, preprocess_adj
+from .preprocess import preprocess_adj, get_feature, fix_seed
 from .model import SAGE_model, SwAVLoss
+
+
+def _edge_index(adj, device):
+    """Match float32 dense nonzero order, including duplicate and zero entries."""
+    csr = adj.tocsr(copy=True)
+    csr.sum_duplicates()
+    csr.sort_indices()
+    rows, cols = csr.astype(np.float32, copy=False).nonzero()
+    return torch.as_tensor(np.stack((rows, cols)), dtype=torch.long, device=device)
 
 
 class SAGE():
@@ -17,10 +27,17 @@ class SAGE():
         epochs=600, 
         dim_hid=64,
         dim_output=32,
-        random_seed=42,
+        random_seed=_seeds.DEFAULT_SEED,
         lamda1=10,
         lamda2=1,
     ):
+        if "pre_domain" not in adata.obs:
+            raise ValueError("Missing adata.obs['pre_domain']. Run consensus_clustering first.")
+        if "feat" not in adata.obsm and "HSG" not in adata.var:
+            raise ValueError("Provide adata.obsm['feat'] or run genes_selection first.")
+        for key in ("adj_opt", "adj_feat", "graph_neigh"):
+            if key not in adata.obsm or adata.obsm[key].shape != (adata.n_obs, adata.n_obs):
+                raise ValueError(f"Expected square adata.obsm[{key!r}]. Run optimize_graph_topology first.")
         self.adata = adata.copy()
         self.device = device
         self.learning_rate = learning_rate
@@ -50,9 +67,9 @@ class SAGE():
         self.adj = self.adata.obsm['adj_opt']
         self.adj_feat = self.adata.obsm['adj_feat']
         self.adj_combine = self.adj + self.adj_feat
-        self.adj_edge_index = torch.tensor(self.adj.toarray(), dtype=torch.float32, device=device).nonzero(as_tuple=False).t()
-        self.adj_feat_edge_index = torch.tensor(self.adj_feat.toarray(), dtype=torch.float32, device=device).nonzero(as_tuple=False).t()
-        self.adj_combine_index = torch.tensor(self.adj_combine.toarray(), dtype=torch.float32, device=device).nonzero(as_tuple=False).t()
+        self.adj_edge_index = _edge_index(self.adj, device)
+        self.adj_feat_edge_index = _edge_index(self.adj_feat, device)
+        self.adj_combine_index = _edge_index(self.adj_combine, device)
         self.graph_neigh = torch.FloatTensor(self.adata.obsm['graph_neigh'].copy() + np.eye(self.adj.shape[0])).to(self.device)
 
         self.dim_input = self.features.shape[1]
@@ -74,13 +91,6 @@ class SAGE():
         if self.swav_loss is None:
             self.swav_loss = SwAVLoss(n_clusters=self.n_clusters)
         print(">>> SAGE model construction completed, training begins.")
-
-        loss_KL_list = []
-        loss_recon_coord_list = []
-        loss_recon_feat_list = []
-        loss_recon_att_list = []
-        loss_list = []
-        loss_graph_list = []
 
         self.model.train()
         epoch_bar = tqdm(range(epochs_t), desc="Training Progress", dynamic_ncols=True)
@@ -114,41 +124,22 @@ class SAGE():
             # Gradient clipping (prevent KL loss gradient explosion)
             torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=2.0)
 
-            # Save loss
-            loss_recon_coord_list.append(self.loss_recon_coord.cpu().item())
-            loss_recon_feat_list.append(self.loss_recon_feat.cpu().item())
-            loss_recon_att_list.append(self.loss_recon_att.cpu().item())
-            loss_graph_list.append(self.graph_loss.cpu().item())
-            loss_KL_list.append(self.loss_KL.cpu().item())
-            loss_list.append(loss.cpu().item())
-
             self.optimizer.zero_grad()
             loss.backward()
             self.optimizer.step()
             epoch_bar.set_postfix(loss=f"{loss.item():.4f}")
-
-        # Plotting (commented out)
-        # plot_loss(epochs_t, loss_recon_coord_list, loss_name='loss_recon_coord')
-        # plot_loss(epochs_t, loss_recon_feat_list, loss_name='loss_recon_feat')
-        # plot_loss(epochs_t, loss_recon_att_list, loss_name='loss_recon_att')
-        # plot_loss(epochs_t, loss_graph_list, loss_name='graph_loss')
-        # plot_loss(epochs_t, loss_KL_list, loss_name='loss_KL')
-        # plot_loss(epochs_t, loss_list, loss_name='loss')
 
         print(">>> Optimization finished for ST data!")
 
         with torch.no_grad():
             self.model.eval()
 
-            self.emb_recon_coord = self.model(self.features, self.adj_edge_index, self.adj_feat_edge_index, self.adj_combine_index)['emb_recon_coord']
-            self.emb_recon_feat = self.model(self.features, self.adj_edge_index, self.adj_feat_edge_index, self.adj_combine_index)['emb_recon_feat']
-            self.emb_recon_att = self.model(self.features, self.adj_edge_index, self.adj_feat_edge_index, self.adj_combine_index)['emb_recon_att']
-
-            self.emb_latent_coord = self.model(self.features, self.adj_edge_index, self.adj_feat_edge_index, self.adj_combine_index)['emb_latent_coord']
-            self.emb_latent_feat = self.model(self.features, self.adj_edge_index, self.adj_feat_edge_index, self.adj_combine_index)['emb_latent_feat']
-            self.emb_latent_att = self.model(self.features, self.adj_edge_index, self.adj_feat_edge_index, self.adj_combine_index)['emb_latent_att']
-
-            self.alpha = self.model(self.features, self.adj_edge_index, self.adj_feat_edge_index, self.adj_combine_index)['alpha']
+            outputs = self.model(
+                self.features, self.adj_edge_index, self.adj_feat_edge_index, self.adj_combine_index
+            )
+            for key in ("emb_recon_coord", "emb_recon_feat", "emb_recon_att",
+                        "emb_latent_coord", "emb_latent_feat", "emb_latent_att", "alpha"):
+                setattr(self, key, outputs[key])
 
             self.adata.obsm['emb_rec_coord'] = self.emb_recon_coord.detach().cpu().numpy()
             self.adata.obsm['emb_rec_feat'] = self.emb_recon_feat.detach().cpu().numpy()
@@ -200,5 +191,8 @@ class SAGE():
         torch.save(self.model.state_dict(), path)
 
     def load_model(self, path):
-        self.model.load_state_dict(torch.load(path))
+        state = torch.load(path, map_location=self.device, weights_only=True)
+        if self.model is None:
+            self.model = SAGE_model(self.dim_input, self.dim_hid, self.dim_output, dropout=0.0).to(self.device)
+        self.model.load_state_dict(state)
         self.model.eval()
