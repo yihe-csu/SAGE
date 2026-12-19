@@ -7,7 +7,7 @@
 
 __author__ = "Yi He"
 __email__ = "heyi@stu.csust.edu.cn"
-__version__ = "1.1.8 "
+__version__ = "1.1.9"
 
 from .utils import *
 from .preprocess import *

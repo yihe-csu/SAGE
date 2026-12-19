@@ -2,7 +2,7 @@ from setuptools import setup, find_packages
 
 setup(
     name     = 'SAGE',
-    version  = '1.1.8',
+    version  = '1.1.9',
     keywords =["spatial transcriptomics", "Graph neural networks", "Contrastive learning"],
     description = 'Spatially Aware Genes Selection and Dual-view Embedding Fusion for Domain Identification in Spatial Transcriptomics',
     license  = 'MIT License',
