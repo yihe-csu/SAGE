@@ -116,7 +116,7 @@ class RuntimeTests(unittest.TestCase):
         labels = a.obsm["clusters_results"].iloc[:, :3].to_numpy()
         expected = (labels[:, None, :] == labels[None, :, :]).mean(axis=2)
         np.fill_diagonal(expected, 0)
-        np.testing.assert_array_equal(a.obsm["consensus_freq"], expected)
+        np.testing.assert_array_equal(a.obsp["consensus_freq"], expected)
 
     def test_checkpoint_on_fresh_instance(self):
         a = example()

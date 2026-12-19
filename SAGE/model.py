@@ -15,10 +15,15 @@ class Encoder_GCN(nn.Module):
         self.gc1 = GCNConv(in_feat, hidden_feat)
         self.fc1 = nn.Linear(hidden_feat, out_feat)
 
-    def forward(self, x, edge_index_adj):
-        x = self.gc1(x, edge_index_adj)
-        x = self.fc1(x)
-        return x 
+    def forward(self, x, edge_index_adj, normalized=None):
+        if normalized is None:
+            x = self.gc1(x, edge_index_adj)
+        else:
+            edges, weights = normalized
+            x = self.gc1.propagate(edges, x=self.gc1.lin(x), edge_weight=weights, size=None)
+            if self.gc1.bias is not None:
+                x = x + self.gc1.bias
+        return self.fc1(x)
     
 class Decoder_GCN(nn.Module):
     def __init__(self, in_feat, hidden_feat, out_feat, dropout=0.0, act=F.relu):
@@ -29,10 +34,14 @@ class Decoder_GCN(nn.Module):
         self.fc1 = nn.Linear(in_feat, hidden_feat)
         self.gc1 = GCNConv(hidden_feat, out_feat)
 
-    def forward(self, x, edge_index_adj):
+    def forward(self, x, edge_index_adj, normalized=None):
         x = self.fc1(x)
-        x = self.gc1(x, edge_index_adj)
-        return x 
+        if normalized is None:
+            return self.gc1(x, edge_index_adj)
+        edges, weights = normalized
+        # Aggregate hidden channels before the linear map to the wider gene space.
+        x = self.gc1.propagate(edges, x=x, edge_weight=weights, size=None)
+        return F.linear(x, self.gc1.lin.weight, self.gc1.bias)
 
 class InnerProductDecoder(nn.Module):
     def __init__(self):
@@ -94,31 +103,28 @@ class SAGE_model(nn.Module):
 
         self.attentionlayer = AttentionLayer(self.dim_out_features,self.dim_out_features)
         
-    def forward(self, features, adj_coord_ei, adj_feat_ei, adj_combine_ei):
-
-        emb_latent_coord = self.encode_gcn_coord(features,adj_coord_ei)
-        emb_latent_feat = self.encode_gcn_feat(features,adj_feat_ei)
-
+    def forward(
+        self, features, adj_coord_ei, adj_feat_ei, adj_combine_ei, *,
+        normalized_graphs=None, reconstruct=True,
+    ):
+        coord, feat, combined = normalized_graphs or (None, None, None)
+        emb_latent_coord = self.encode_gcn_coord(features, adj_coord_ei, coord)
+        emb_latent_feat = self.encode_gcn_feat(features, adj_feat_ei, feat)
         emb_latent_att, alpha = self.attentionlayer(emb_latent_coord, emb_latent_feat)
-
-        emb_recon_coord = self.decode_gcn(emb_latent_coord,adj_coord_ei)
-
-        emb_recon_feat  =  self.decode_gcn(emb_latent_feat,adj_feat_ei)
-        
-        emb_recon_att   =   self.decode_gcn_att(emb_latent_att,adj_combine_ei)
-          
-
-        results = {'emb_latent_att':emb_latent_att,
-                  'emb_recon_coord':emb_recon_coord,
-                  'emb_recon_feat':emb_recon_feat,
-                  "emb_recon_att":emb_recon_att,
-                  'emb_latent_coord':emb_latent_coord,
-                  'emb_latent_feat':emb_latent_feat,
-                  'alpha':alpha,
-                  }
-        
+        results = {
+            "emb_latent_att": emb_latent_att,
+            "emb_latent_coord": emb_latent_coord,
+            "emb_latent_feat": emb_latent_feat,
+            "alpha": alpha,
+        }
+        if reconstruct:
+            results.update(
+                emb_recon_coord=self.decode_gcn(emb_latent_coord, adj_coord_ei, coord),
+                emb_recon_feat=self.decode_gcn(emb_latent_feat, adj_feat_ei, feat),
+                emb_recon_att=self.decode_gcn_att(emb_latent_att, adj_combine_ei, combined),
+            )
         return results
-    
+
     def bce_loss(self, adj_reconstructed, adj_original):
   
         # Convert to float type

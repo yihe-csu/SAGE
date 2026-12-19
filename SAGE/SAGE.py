@@ -1,10 +1,13 @@
 from . import _seeds
+from ._graphs import pairwise
 from functools import cached_property
+from time import perf_counter
 import torch
 import numpy as np
 import torch.nn.functional as F
 import scanpy as sc
 from tqdm import tqdm
+from torch_geometric.nn.conv.gcn_conv import gcn_norm
 from .preprocess import preprocess_adj, get_feature, fix_seed
 from .model import SAGE_model, SwAVLoss
 
@@ -41,16 +44,21 @@ class SAGE():
         *,
         swav_weight=0.0,
         max_grad_norm=2.0,
+        store_reconstruction=True,
+        profile=False,
+        log_every=10,
     ):
         if "pre_domain" not in adata.obs:
             raise ValueError("Missing adata.obs['pre_domain']. Run consensus_clustering first.")
         if "feat" not in adata.obsm and "HSG" not in adata.var:
             raise ValueError("Provide adata.obsm['feat'] or run genes_selection first.")
         for key in ("adj_opt", "adj_feat"):
-            if key not in adata.obsm or adata.obsm[key].shape != (adata.n_obs, adata.n_obs):
-                raise ValueError(f"Expected square adata.obsm[{key!r}]. Run optimize_graph_topology first.")
+            try:
+                pairwise(adata, key)
+            except KeyError as error:
+                raise ValueError(str(error)) from error
         self.adata = adata.copy()
-        self.device = device
+        self.device = torch.device(device)
         self.learning_rate = learning_rate
         self.weight_decay = weight_decay
         self.epochs = epochs
@@ -60,7 +68,12 @@ class SAGE():
         if swav_weight < 0 or (max_grad_norm is not None and max_grad_norm <= 0):
             raise ValueError("swav_weight must be nonnegative and max_grad_norm positive or None.")
         self.swav_weight = swav_weight
+        if log_every < 1:
+            raise ValueError("log_every must be positive.")
         self.max_grad_norm = max_grad_norm
+        self.store_reconstruction = store_reconstruction
+        self.profile = profile
+        self.log_every = log_every
         self.n_clusters = adata.obs["pre_domain"].nunique()
         fix_seed(self.random_seed)
 
@@ -79,12 +92,16 @@ class SAGE():
             get_feature(self.adata)
 
         self.features = torch.FloatTensor(self.adata.obsm['feat'].copy()).to(self.device)
-        coord = self.adata.obsm['adj_opt']
-        feat = self.adata.obsm['adj_feat']
+        coord = pairwise(self.adata, "adj_opt")
+        feat = pairwise(self.adata, "adj_feat")
         self.adj_combine = coord + feat
         self.adj_edge_index = _edge_index(coord, device)
         self.adj_feat_edge_index = _edge_index(feat, device)
         self.adj_combine_index = _edge_index(self.adj_combine, device)
+        self._normalized_graphs = tuple(
+            gcn_norm(edges, num_nodes=self.adata.n_obs, dtype=self.features.dtype)
+            for edges in (self.adj_edge_index, self.adj_feat_edge_index, self.adj_combine_index)
+        )
         self._coord_loss_edges = _positive_loss_edges(coord, device)
         self._feat_loss_edges = _positive_loss_edges(feat, device)
 
@@ -95,18 +112,20 @@ class SAGE():
     @cached_property
     def adj(self):
         """Legacy dense normalized coordinate adjacency, materialized on access."""
-        return torch.as_tensor(preprocess_adj(self.adata.obsm['adj_opt']), dtype=torch.float32, device=self.device)
+        return torch.as_tensor(preprocess_adj(pairwise(self.adata, "adj_opt")), dtype=torch.float32, device=self.device)
 
     @cached_property
     def adj_feat(self):
         """Legacy dense normalized feature adjacency, materialized on access."""
-        return torch.as_tensor(preprocess_adj(self.adata.obsm['adj_feat']), dtype=torch.float32, device=self.device)
+        return torch.as_tensor(preprocess_adj(pairwise(self.adata, "adj_feat")), dtype=torch.float32, device=self.device)
 
     @cached_property
     def graph_neigh(self):
         """Legacy dense spatial adjacency with self-loops, materialized on access."""
-        neighbors = self.adata.obsm['graph_neigh']
-        return torch.as_tensor(neighbors + np.eye(neighbors.shape[0]), dtype=torch.float32, device=self.device)
+        key = "graph_neigh" if "graph_neigh" in self.adata.obsm else "adj"
+        neighbors = pairwise(self.adata, key)
+        dense = neighbors.toarray() if hasattr(neighbors, "toarray") else neighbors
+        return torch.as_tensor(dense + np.eye(neighbors.shape[0]), dtype=torch.float32, device=self.device)
 
     def train(self, epochs_t=None):
         if epochs_t is None:
@@ -123,8 +142,23 @@ class SAGE():
 
         self.model.train()
         epoch_bar = tqdm(range(epochs_t), desc="Training Progress", dynamic_ncols=True)
+        timing = self.training_profile = {"forward": 0., "loss": 0., "backward_step": 0.}
+
+        def timestamp():
+            if not self.profile:
+                return 0.
+            if self.device.type == "cuda":
+                torch.cuda.synchronize(self.device)
+            return perf_counter()
+
         for epoch in epoch_bar:
-            results = self.model(self.features, self.adj_edge_index, self.adj_feat_edge_index, self.adj_combine_index)
+            start = timestamp()
+            results = self.model(
+                self.features, self.adj_edge_index, self.adj_feat_edge_index, self.adj_combine_index,
+                normalized_graphs=self._normalized_graphs,
+            )
+            after_forward = timestamp()
+            timing["forward"] += after_forward - start
 
             self.loss_KL = self.features.new_zeros(())
             if self.swav_loss is not None and self.swav_weight:
@@ -152,6 +186,8 @@ class SAGE():
                 weights['att'] * self.loss_att
             )
 
+            before_backward = timestamp()
+            timing["loss"] += before_backward - after_forward
             self.optimizer.zero_grad(set_to_none=True)
             loss.backward()
             if self.max_grad_norm is not None:
@@ -159,7 +195,9 @@ class SAGE():
                     self.model.parameters(), max_norm=self.max_grad_norm, error_if_nonfinite=True
                 )
             self.optimizer.step()
-            epoch_bar.set_postfix(loss=f"{loss.item():.4f}")
+            timing["backward_step"] += timestamp() - before_backward
+            if (epoch + 1) % self.log_every == 0 or epoch + 1 == epochs_t:
+                epoch_bar.set_postfix(loss=f"{loss.item():.4f}")
 
         print(">>> Optimization finished for ST data!")
 
@@ -167,21 +205,16 @@ class SAGE():
             self.model.eval()
 
             outputs = self.model(
-                self.features, self.adj_edge_index, self.adj_feat_edge_index, self.adj_combine_index
+                self.features, self.adj_edge_index, self.adj_feat_edge_index, self.adj_combine_index,
+                normalized_graphs=self._normalized_graphs, reconstruct=self.store_reconstruction,
             )
-            for key in ("emb_recon_coord", "emb_recon_feat", "emb_recon_att",
-                        "emb_latent_coord", "emb_latent_feat", "emb_latent_att", "alpha"):
-                setattr(self, key, outputs[key])
-
-            self.adata.obsm['emb_rec_coord'] = self.emb_recon_coord.detach().cpu().numpy()
-            self.adata.obsm['emb_rec_feat'] = self.emb_recon_feat.detach().cpu().numpy()
-            self.adata.obsm['emb_rec_att'] = self.emb_recon_att.detach().cpu().numpy()
-
-            self.adata.obsm['emb_latent_coord'] = self.emb_latent_coord.detach().cpu().numpy()
-            self.adata.obsm['emb_latent_feat'] = self.emb_latent_feat.detach().cpu().numpy()
-            self.adata.obsm['emb_latent_att'] = self.emb_latent_att.detach().cpu().numpy()
-
-            self.adata.obsm['alpha'] = self.alpha.detach().cpu().numpy()
+            for key, value in outputs.items():
+                setattr(self, key, value)
+                output_key = key.replace("emb_recon_", "emb_rec_")
+                self.adata.obsm[output_key] = value.detach().cpu().numpy()
+            if not self.store_reconstruction:
+                for view in ("coord", "feat", "att"):
+                    self.adata.obsm.pop(f"emb_rec_{view}", None)
 
             return self.adata
 

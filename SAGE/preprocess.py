@@ -1,4 +1,5 @@
 from . import _seeds
+from ._graphs import cosine_topk, pairwise, spatial_neighbors
 import os
 import torch
 import random
@@ -20,29 +21,13 @@ import igraph as ig
 import leidenalg
 
 def construct_interaction_KNN(adata, n_neighbors=7):
-    position = adata.obsm['spatial']
-    n_spot = position.shape[0]
-
-    # Calculate K nearest neighbors
-    nbrs = NearestNeighbors(n_neighbors=n_neighbors + 1).fit(position)  
-    _, indices = nbrs.kneighbors(position)
-
-    # Build adjacency matrix coordinate indices
-    row_idx = np.repeat(np.arange(n_spot), n_neighbors)  # Source node indices
-    col_idx = indices[:, 1:].flatten()  # Target node indices (excluding self)
-
-    # Build adjacency matrix (initially all 1)
-    data = np.ones_like(row_idx)
-    interaction_sparse = scipy.sparse.csr_matrix((data, (row_idx, col_idx)), shape=(n_spot, n_spot))
-
-    # Ensure symmetry (undirected graph)
-    interaction_sparse = interaction_sparse.maximum(interaction_sparse.T)
-
-    # Store in adata.obsm['adj']
-    adata.obsm['graph_neigh'] = interaction_sparse.toarray()  # Store as numpy.ndarray
-    adata.obsm['adj'] = interaction_sparse
-
-    print('>>> Graph_coord constructed!')
+    if n_neighbors < 1:
+        raise ValueError("n_neighbors must be positive.")
+    indices = spatial_neighbors(adata.obsm["spatial"], n_neighbors)
+    n, k = indices.shape
+    rows = np.repeat(np.arange(n), k)
+    directed = sp.csr_matrix((np.ones(len(rows)), (rows, indices.ravel())), shape=(n, n))
+    adata.obsp["adj"] = directed.maximum(directed.T)
 
 
 def compute_cosine_similarity_matrix(adata, use_rep='X_pca'):
@@ -56,8 +41,8 @@ def optimize_cut_adj_matrix(adata, threshold=0.2, min_neighbors=1):
     """Prune weakest undirected edges while protecting both endpoints."""
     if min_neighbors < 0:
         raise ValueError("min_neighbors must be nonnegative.")
-    adj = adata.obsm["adj"].tocsr()
-    consensus = adata.obsm["consensus_freq"]
+    adj = pairwise(adata, "adj").tocsr()
+    consensus = pairwise(adata, "consensus_freq")
     edges = sp.triu(adj, k=1).tocoo()
     scores = np.asarray(consensus[edges.row, edges.col]).ravel()
     degree = np.diff(adj.indptr).copy()
@@ -86,79 +71,61 @@ def optimize_cut_adj_matrix(adata, threshold=0.2, min_neighbors=1):
 
 ################# feature graph #################
 
-def construct_interaction_by_feat(adata, n_neighbors=7):
-    adj_matrix = adata.obsm["adj"].copy()
-    pairwise_probabilities = adata.obsm["consensus_freq"].copy()
-    cosine_sim_matrix = adata.obsm["cos_sim_mat"].copy()
-
-    optimized_add_adj_matrix, optimization_info = optimize_add_adj_matrix(
-        adj_matrix, 
-        pairwise_probabilities, 
-        cosine_sim_matrix, 
-        max_edges_per_spot=n_neighbors
+def construct_interaction_by_feat(adata, n_neighbors=7, *, feature_rep="X_pca", candidate_k=7,
+                                  base_graph="adj", block_size=256):
+    if feature_rep == "topic":
+        embedding = adata.obsm["W_nmf_norm"][:, adata.uns["final_topics"]]
+    else:
+        if feature_rep not in adata.obsm:
+            raise ValueError(f"Missing adata.obsm[{feature_rep!r}] for feature graph construction.")
+        embedding = adata.obsm[feature_rep]
+    top_neighbors = cosine_topk(embedding, candidate_k, block_size)
+    return _add_feature_edges(
+        pairwise(adata, base_graph), pairwise(adata, "consensus_freq"),
+        top_neighbors, n_neighbors,
     )
-    # Store sparse matrix, do not convert to dense, save memory
-   
-    print('>>> Graph_feat constructed!')
 
-    return optimized_add_adj_matrix, optimization_info
 
-def optimize_add_adj_matrix(adj_matrix, pairwise_probabilities, cosine_sim_matrix, max_edges_per_spot):
-
-    adj_matrix = adj_matrix.copy().tolil()  # Use LIL format for efficient edge addition
-    n = adj_matrix.shape[0]
-    
-    # Record number of added edges per node
-    added_edges_per_spot = np.zeros(n, dtype=int)
-    added_edges = 0
-
-    # Iterate over each node
-    for i in range(n):
-        # Get co-occurrence probability and cosine similarity for current node
-        
-        # 1. First select neighbors with co-occurrence probability 1
-        full_prob_neighbors = np.where(pairwise_probabilities[i] == 1)[0]
-
-        # 2. If less than 7, supplement with highest co-occurrence probability neighbors
-        if len(full_prob_neighbors) < 7:
-            remaining_neighbors = np.where(pairwise_probabilities[i] < 1)[0]
-            sorted_remaining_neighbors = remaining_neighbors[np.argsort(pairwise_probabilities[i][remaining_neighbors])[::-1]]
-            prob_neighbors = np.concatenate((full_prob_neighbors, sorted_remaining_neighbors))[:7]
+def _add_feature_edges(adj, consensus, top_neighbors, max_added_degree):
+    if max_added_degree < 0:
+        raise ValueError("max_added_degree must be nonnegative.")
+    result = adj.tolil(copy=True)
+    added = np.zeros(result.shape[0], dtype=int)
+    k = top_neighbors.shape[1]
+    for i, neighbors in enumerate(top_neighbors):
+        if sp.issparse(consensus):
+            row = consensus.getrow(i)
+            scores = dict(zip(row.indices, row.data))
+            strong = {j for j, p in scores.items() if j != i and p == 1}
+            eligible = sorted((j for j in scores if j != i), key=lambda j: (-scores[j], j))
         else:
-            prob_neighbors = full_prob_neighbors
-            
-        sim_neighbors = np.argsort(cosine_sim_matrix[i])[::-1][:7]  # Take top 7 by cosine similarity
+            row = consensus[i]
+            scores = row
+            strong = set(np.flatnonzero(row == 1)) - {i}
+            eligible = np.argsort(-row, kind="stable")
+            eligible = eligible[eligible != i]
+        allowed = strong if len(strong) >= k else strong | set(eligible[:k])
+        ranked = sorted(allowed.intersection(neighbors), key=lambda j: (-scores[j], j))
+        for j in ranked:
+            if added[i] >= max_added_degree:
+                break
+            if i != j and added[j] < max_added_degree and result[i, j] == 0:
+                result[i, j] = result[j, i] = 1
+                added[i] += 1
+                added[j] += 1
 
-        # Take intersection
-        common_neighbors = set(prob_neighbors) & set(sim_neighbors)
-        
-        # Sort by co-occurrence probability, prioritize higher probability
-        sorted_neighbors = sorted(common_neighbors, key=lambda j: pairwise_probabilities[i, j], reverse=True)
-
-        for j in sorted_neighbors:
-            # Ensure i != j and edge does not already exist
-            if i != j and adj_matrix[i, j] == 0:
-                # Check if max edges per node exceeded
-                if added_edges_per_spot[i] < max_edges_per_spot and added_edges_per_spot[j] < max_edges_per_spot:
-                    # Add edge if conditions met
-                    adj_matrix[i, j] = 1
-                    adj_matrix[j, i] = 1  # Ensure symmetry
-                    added_edges += 1
-                    added_edges_per_spot[i] += 1
-                    added_edges_per_spot[j] += 1
-
-    # Ensure result is CSR format
-    adj_matrix = adj_matrix.tocsr()
-    adj_matrix.eliminate_zeros()
-
-    # Record optimization info
-    optimization_info = {
-        "added_edges": added_edges,
-        "final_added_edges_per_node": added_edges_per_spot
+    return result.tocsr(), {
+        "added_edges": int(added.sum() // 2),
+        "final_added_edges_per_node": added,
     }
 
-    return adj_matrix, optimization_info
 
+def optimize_add_adj_matrix(adj_matrix, pairwise_probabilities, cosine_sim_matrix, max_edges_per_spot):
+    """Compatibility entry point for callers with a precomputed cosine matrix."""
+    scores = cosine_sim_matrix.copy()
+    np.fill_diagonal(scores, -np.inf)
+    top_neighbors = np.argsort(-scores, axis=1, kind="stable")[:, :min(7, max(0, scores.shape[0] - 1))]
+    return _add_feature_edges(adj_matrix, pairwise_probabilities, top_neighbors, max_edges_per_spot)
 
 
 def pre_cluster(adata, method="mclust", n_clusters=7, res=1, dims=25, radius=20, refinement=False):
@@ -232,7 +199,7 @@ def topics_selection(adata, n_topics=10):
     print(">>> adata.uns['sorted_indices_imp'] generate!")
     print(">>> adata.uns['final_topics'] generate!")
 
-def genes_selection(adata, n_genes=3000, lower_p=15, upper_p=95):
+def genes_selection(adata, n_genes=3000, lower_p=15, upper_p=95, *, compute_markers=True):
     adata = utils.get_top_n_genes_for_topics(adata, n=100)
     utils.select_genes_from_hvgs(adata, total_genes=n_genes, lower_p=lower_p, upper_p=upper_p)
     adata = utils.create_genes_add_column(adata, n_max=n_genes // 4)
@@ -241,6 +208,9 @@ def genes_selection(adata, n_genes=3000, lower_p=15, upper_p=95):
     print('>>> HSGs selected!')
     print(">>> adata.uns['HSG'] generate!")
 
+    if not compute_markers:
+        return adata
+
     ##### generate marker_genes_dict (by the way)#########
     # 1. Compute gene-topic correlation matrix
     utils.compute_gene_topic_corr(adata, method="pearson")
@@ -248,6 +218,7 @@ def genes_selection(adata, n_genes=3000, lower_p=15, upper_p=95):
     # 2. Generate marker genes dictionary
     utils.generate_marker_genes_dict(adata, corr_threshold=0.2)
     print(">>> adata.uns['marker_genes_all_dict'] generate! (corr_threshold=0.2)")
+    return adata
 
 def get_feature(adata):
     """Extracts feature matrix from selected genes and generates augmented features."""
@@ -322,6 +293,9 @@ def consensus_clustering(
     refinement=True,
     *,
     random_seed=None,
+    consensus_mode='full',
+    consensus_k=15,
+    block_size=256,
 ):
     seed = _seeds.DEFAULT_SEED if random_seed is None else random_seed
     consensus_seed = _seeds.CONSENSUS_SEED if random_seed is None else random_seed
@@ -370,27 +344,46 @@ def consensus_clustering(
         columns=[f"{method}_{p:.2f}" for p in param_list]
     )
     
-    # Compute consensus matrix
+    if block_size < 1 or consensus_mode not in {"full", "candidate"} or consensus_k < 1:
+        raise ValueError("Expected full or candidate consensus and positive neighbor/block size.")
     print(">>> Computing consensus matrix...")
-    start_time = time.time()
-    num_objects = len(cluster_labels[0])
-    similarity_matrix = np.zeros((num_objects, num_objects), dtype=int)
+    labels = np.asarray(cluster_labels)
+    n_runs, n = labels.shape
+    if consensus_mode == "full":
+        # Accumulate one row block at a time and allocate only the final dense matrix.
+        pairwise_probabilities = np.empty((n, n), dtype=np.float64)
+        count_dtype = np.min_scalar_type(n_runs)
+        for start in range(0, n, block_size):
+            stop = min(start + block_size, n)
+            counts = np.zeros((stop - start, n), dtype=count_dtype)
+            for run_labels in labels:
+                counts += run_labels[start:stop, None] == run_labels[None, :]
+            pairwise_probabilities[start:stop] = counts / n_runs
+        np.fill_diagonal(pairwise_probabilities, 0)
+        rows, cols = np.nonzero(pairwise_probabilities)
+        weights = pairwise_probabilities[rows, cols]
+    else:
+        spatial = spatial_neighbors(adata.obsm["spatial"], consensus_k)
+        transcriptomic = cosine_topk(adata.obsm[use_rep], consensus_k, block_size)
+        neighbors = np.concatenate((spatial, transcriptomic), axis=1)
+        source = np.repeat(np.arange(n), neighbors.shape[1])
+        target = neighbors.ravel()
+        mask = sp.csr_matrix((np.ones(len(source), dtype=bool), (source, target)), shape=(n, n))
+        rows, cols = mask.maximum(mask.T).nonzero()
+        weights = np.zeros(len(rows), dtype=np.float64)
+        for run_labels in labels:
+            weights += run_labels[rows] == run_labels[cols]
+        weights /= n_runs
+        retain = weights > 0
+        rows, cols, weights = rows[retain], cols[retain], weights[retain]
+        pairwise_probabilities = sp.csr_matrix((weights, (rows, cols)), shape=(n, n))
 
-    for labels in cluster_labels:
-        labels = np.array(labels)
-        bool_matrix = labels[:, None] == labels
-        similarity_matrix += bool_matrix
-
-    pairwise_probabilities = similarity_matrix / len(cluster_labels)
-    np.fill_diagonal(pairwise_probabilities, 0)
-
-    print(f">>> Consensus matrix computed. Time elapsed: {time.time() - start_time:.2f} seconds")
-
-    # Perform Leiden clustering on the consensus matrix
-    print(">>> Performing final Leiden clustering on consensus matrix...")
-    G = ig.Graph.Adjacency((pairwise_probabilities > 0).tolist())
-    G.es['weight'] = pairwise_probabilities[pairwise_probabilities.nonzero()]
-    partition = leidenalg.find_partition(G, leidenalg.SurpriseVertexPartition, weights='weight', seed=seed)
+    print(">>> Performing final Leiden clustering on consensus graph...")
+    graph = ig.Graph(n=n, edges=np.column_stack((rows, cols)), directed=True)
+    graph.es["weight"] = weights
+    partition = leidenalg.find_partition(
+        graph, leidenalg.SurpriseVertexPartition, weights="weight", seed=seed
+    )
     print(">>> Consensus clustering completed.")
 
     con_domain = np.array(partition.membership)
@@ -407,14 +400,15 @@ def consensus_clustering(
         adata.obsm["clusters_results"] = clusters_df
 
     adata.obs["pre_domain"] = adata.obs["pre_domain"].astype("category")
-    adata.obsm["consensus_freq"] = pairwise_probabilities
+    adata.obsp["consensus_freq"] = pairwise_probabilities
     adata.uns["sage_consensus_config"] = {
         "method": method, "parameters": params.tolist(), "use_rep": use_rep, "dims": dims,
         "seed": seed, "run_seed": consensus_seed, "refinement": refinement,
+        "consensus_mode": consensus_mode, "consensus_k": consensus_k, "block_size": block_size,
     }
 
     print(">>> adata.obs['pre_domain'] generated!")
-    print(">>> adata.obsm['consensus_freq'] generated!")
+    print(">>> adata.obsp['consensus_freq'] generated!")
     print(">>> adata.obsm['clusters_results'] generated!")
 
 
@@ -474,9 +468,19 @@ def optimize_graph_topology(
     min_neighbor=2,
     n_neig_feat=20,
     verbose=False,
-    use_rep=None
+    use_rep=None,
+    *,
+    feature_rep="X_pca",
+    candidate_k=7,
+    max_added_degree=None,
+    feature_base="original",
+    block_size=256,
 ):
 
+    if feature_base not in {"original", "pruned", "independent"}:
+        raise ValueError("feature_base must be original, pruned, or independent.")
+    if verbose and (use_rep is None or use_rep not in adata.obs):
+        raise ValueError("verbose diagnostics require an existing ground-truth column in use_rep.")
     # ----- Step 1: Construct initial coord-based graph -----
     construct_interaction_KNN(adata, n_neighbors=n_neig_coord)
     
@@ -485,32 +489,43 @@ def optimize_graph_topology(
         threshold=cut_side_thr,
         min_neighbors=min_neighbor
     )
-    adata.obsm["adj_opt"] = adj_opt
+    adata.obsp["adj_opt"] = adj_opt
     adata.obs["cut_spots"] = cut_spots
     adata.obs["cut_spots"] = adata.obs["cut_spots"].astype("category")
-    print(">>> adata.obsm['adj_opt'] generate!")
+    print(">>> adata.obsp['adj_opt'] generated!")
 
     if verbose:
         if use_rep is None:
             raise ValueError("`use_rep` must be specified when verbose=True.")
         print(f"Removed edges (cut-side): {opt_info_1['removed_edges']}")
-        adj = adata.obsm["adj"]
+        adj = pairwise(adata, "adj")
         ground_truth = adata.obs[use_rep].values
         acc_cut = calculate_cut_side_accuracy(adj, adj_opt, ground_truth)
         print(f"Cut-side accuracy: {acc_cut:.3f}")
 
     # ----- Step 2: Construct feature-based graph -----
-    compute_cosine_similarity_matrix(adata)
+    max_added_degree = n_neig_feat if max_added_degree is None else max_added_degree
+    if feature_base == "independent":
+        adata.obsp["sage_empty_graph"] = sp.csr_matrix(adj_opt.shape, dtype=adj_opt.dtype)
+    base_key = {"original": "adj", "pruned": "adj_opt", "independent": "sage_empty_graph"}[feature_base]
     adj_feat, opt_info_2 = construct_interaction_by_feat(
-        adata,
-        n_neighbors=n_neig_feat
+        adata, n_neighbors=max_added_degree, feature_rep=feature_rep,
+        candidate_k=candidate_k, base_graph=base_key, block_size=block_size,
     )
-    adata.obsm["adj_feat"] = adj_feat
-    print(">>> adata.obsm['adj_feat'] generate!")
+    if feature_base == "independent":
+        del adata.obsp["sage_empty_graph"]
+    adata.obsp["adj_feat"] = adj_feat
+    adata.uns["sage_graph_config"] = {
+        "spatial_neighbors": n_neig_coord, "cut_threshold": cut_side_thr,
+        "min_degree": min_neighbor, "candidate_k": candidate_k,
+        "max_added_degree": max_added_degree, "feature_rep": feature_rep,
+        "feature_base": feature_base, "block_size": block_size,
+    }
+    print(">>> adata.obsp['adj_feat'] generated!")
 
     if verbose:
         print(f"Added edges (add-side): {opt_info_2['added_edges']}")
-        adj = adata.obsm["adj"]
+        adj = pairwise(adata, "adj")
         ground_truth = adata.obs[use_rep].values
         acc_add = calculate_add_side_accuracy(adj, adj_feat, ground_truth)
         print(f"Add-side accuracy: {acc_add:.3f}")

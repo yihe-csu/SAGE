@@ -1,3 +1,4 @@
+from ._graphs import pairwise
 import scanpy as sc
 import matplotlib.pyplot as plt
 import os
@@ -925,8 +926,8 @@ def plot_neighbors_cut(
     show=True
 ):
     # Extract original and optimized adjacency matrices
-    adj_orig = adata.obsm["adj"]
-    adj_opt = adata.obsm["adj_opt"]
+    adj_orig = pairwise(adata, "adj")
+    adj_opt = pairwise(adata, "adj_opt")
 
     # Convert to sparse format if not already
     adj_orig = adj_orig.tocsr()

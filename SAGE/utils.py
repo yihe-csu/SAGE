@@ -1,4 +1,5 @@
 from . import _seeds
+from ._graphs import spatial_neighbors
 import numpy as np
 import pandas as pd
 import scipy.sparse as sp
@@ -76,44 +77,43 @@ def clustering(adata, data, method='mclust', n_clusters=7, radius=50, res=1, ref
         raise ValueError(f"Unsupported clustering method: {method}")
 
     if refinement:
-        new_type = refine_label(adata, radius, key='domain')
-        adata.obs['domain'] = new_type
+        adata.obs["domain_raw"] = adata.obs["domain"].copy()
+        adata.obs["domain_refined"] = refine_label(adata, radius, key="domain")
+        adata.obs["domain"] = adata.obs["domain_refined"]
 
     return adata
 
 
-def refine_label(adata, radius=50, key='label'):
-    n_neigh = radius
-    new_type = []
-    old_type = adata.obs[key].values
-    
-    # Calculate distance
-    position = adata.obsm['spatial']
-    distance = ot.dist(position, position, metric='euclidean')
-           
-    n_cell = distance.shape[0]
-    
-    for i in range(n_cell):
-        vec = distance[i, :]
-        index = vec.argsort()
-        neigh_type = []
-        for j in range(1, n_neigh+1):
-            neigh_type.append(old_type[index[j]])
-        max_type = max(neigh_type, key=neigh_type.count)
-        new_type.append(max_type)
-        
-    new_type = [str(i) for i in list(new_type)]    
-    # adata.obs['label_refined'] = np.array(new_type)
-    
-    return new_type
+def refine_label(adata, radius=50, key="label"):
+    """Predict each label by voting among up to radius spatial neighbors."""
+    if radius < 0:
+        raise ValueError("radius must be nonnegative.")
+    labels = adata.obs[key].astype(str).to_numpy()
+    neighbors = spatial_neighbors(adata.obsm["spatial"], radius)
+    if neighbors.shape[1] == 0:
+        return labels.tolist()
+    result = []
+    for indices in neighbors:
+        # Ties retain the label of the closest neighbor among the tied labels.
+        votes = labels[indices].tolist()
+        counts = {}
+        for label in votes:
+            counts[label] = counts.get(label, 0) + 1
+        result.append(max(counts, key=counts.get))
+    return result
+
 
 def perform_nmf(adata, n_topics=20, random_state=_seeds.DEFAULT_SEED, max_iter=500):
 
     # Start timing
     start_time = time.time()
 
-    # Convert to dense matrix if it's sparse
-    X = adata.X.A if hasattr(adata.X, "A") else adata.X
+    X = adata.X.tocsr() if sp.issparse(adata.X) else np.asarray(adata.X)
+    values = X.data if sp.issparse(X) else X
+    if not 1 <= n_topics <= min(X.shape):
+        raise ValueError("n_topics must be between 1 and the smaller dimension of adata.X.")
+    if not np.isfinite(values).all() or (values < 0).any():
+        raise ValueError("NMF requires finite, nonnegative expression.")
     
     # Define NMF model
     nmf_model = NMF(n_components=n_topics, init='nndsvd', random_state=random_state, max_iter=max_iter)
@@ -126,7 +126,10 @@ def perform_nmf(adata, n_topics=20, random_state=_seeds.DEFAULT_SEED, max_iter=5
     adata.obsm["W_nmf"] = W_nmf  # Each spot's topic weights
     adata.varm["H_nmf"] = H_nmf.T  # Each gene's topic contributions
 
-    adata.obsm["W_nmf_norm"] = (W_nmf - np.min(W_nmf, axis=0)) / (np.ptp(W_nmf, axis=0))  # ptp() calculates max - min
+    ranges = np.ptp(W_nmf, axis=0)
+    adata.obsm["W_nmf_norm"] = np.divide(
+        W_nmf - W_nmf.min(axis=0), ranges, out=np.zeros_like(W_nmf), where=ranges > 0
+    )
     # End timing
     end_time = time.time()
 
@@ -707,57 +710,31 @@ def export_Corr_to_csv(adata, out_dir):
 
 ############################## select marker genes for each topics (without multigenes)###############################
 
-def compute_gene_topic_corr(adata, method="pearson"):
-
-    # Get spots × genes matrix (gene expression)
-    gene_expr_matrix = adata.X
-
-    # If gene_expr_matrix is sparse, convert to dense
-    if sp.issparse(gene_expr_matrix):
-        gene_expr_matrix = gene_expr_matrix.toarray()
-    
-    # Get spots × topics matrix (topic probability)
-    topic_matrix = adata.obsm["W_nmf"]
-
-    # Ensure data is float type to avoid integer calculation errors
-    gene_expr_matrix = gene_expr_matrix.astype(np.float64)
-    topic_matrix = topic_matrix.astype(np.float64)
-
+def compute_gene_topic_corr(adata, method="pearson", *, block_size=1024):
+    """Compute gene by topic associations without densifying sparse expression."""
+    if method not in {"pearson", "cosine"} or block_size < 1:
+        raise ValueError("Expected pearson or cosine with positive block_size.")
+    x = adata.X
+    y = np.asarray(adata.obsm["W_nmf"], dtype=np.float64)
+    if x.shape[0] == 0 or not np.isfinite(y).all():
+        raise ValueError("Correlation requires observations and finite topic weights.")
+    if sp.issparse(x):
+        x = x.tocsc()
     if method == "pearson":
-        # Calculate Pearson correlation coefficient
-        gene_mean = np.mean(gene_expr_matrix, axis=0, keepdims=True)  # Mean of each gene
-        gene_std = np.std(gene_expr_matrix, axis=0, keepdims=True)  # Std of each gene
-        topic_mean = np.mean(topic_matrix, axis=0, keepdims=True)  # Mean of each topic
-        topic_std = np.std(topic_matrix, axis=0, keepdims=True)  # Std of each topic
+        y = y - y.mean(axis=0)
+    y_norm = np.linalg.norm(y, axis=0)
+    result = np.zeros((x.shape[1], y.shape[1]), dtype=np.float64)
+    for start in range(0, x.shape[1], block_size):
+        stop = min(x.shape[1], start + block_size)
+        block = x[:, start:stop].astype(np.float64, copy=False)
+        squares = block.multiply(block) if sp.issparse(block) else np.square(block)
+        norm2 = np.asarray(squares.sum(axis=0)).ravel()
+        if method == "pearson":
+            norm2 -= np.asarray(block.sum(axis=0)).ravel() ** 2 / x.shape[0]
+        denominator = np.sqrt(np.maximum(norm2, 0))[:, None] * y_norm
+        np.divide(block.T @ y, denominator, out=result[start:stop], where=denominator > 0)
+    adata.varm["gene_topic_corr"] = np.clip(result, -1, 1)
 
-        # Standardize matrix (Z-score)
-        gene_expr_norm = (gene_expr_matrix - gene_mean) / gene_std  # spots × genes
-        topic_norm = (topic_matrix - topic_mean) / topic_std  # spots × topics
-
-        # Calculate Pearson correlation coefficient matrix (genes × topics)
-        correlation_matrix = np.dot(gene_expr_norm.T, topic_norm) / gene_expr_matrix.shape[0]
-
-    elif method == "cosine":
-        # Calculate cosine similarity
-        gene_norm = np.linalg.norm(gene_expr_matrix, axis=0, keepdims=True)  # L2 norm for each gene
-        topic_norm = np.linalg.norm(topic_matrix, axis=0, keepdims=True)  # L2 norm for each topic
-        
-        # Avoid division by 0
-        gene_norm[gene_norm == 0] = 1e-10
-        topic_norm[topic_norm == 0] = 1e-10
-        
-        # Normalize
-        gene_expr_norm = gene_expr_matrix / gene_norm
-        topic_norm = topic_matrix / topic_norm
-
-        # Calculate cosine similarity (genes × topics)
-        correlation_matrix = np.dot(gene_expr_norm.T, topic_norm)
-
-    else:
-        raise ValueError("method only supports 'pearson' or 'cosine'")
-
-    # Store in adata.varm
-    adata.varm["gene_topic_corr"] = correlation_matrix
 
 def generate_marker_genes_dict(adata, corr_threshold=0.2):
 

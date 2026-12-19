@@ -75,3 +75,56 @@ class CorrectnessTests(TestCase):
                                       refinement=False, random_seed=13)
             outputs.append(a.obs["pre_domain"].to_numpy())
         np.testing.assert_array_equal(*outputs)
+
+class EfficiencyTests(TestCase):
+    def test_cached_decoder_matches_gcn_output_and_gradients(self):
+        trainer = SAGE.SAGE(example())
+        model = SAGE.SAGE_model(trainer.dim_input, trainer.dim_hid, trainer.dim_output)
+        features = trainer.features.detach().requires_grad_()
+        args = (features, trainer.adj_edge_index, trainer.adj_feat_edge_index, trainer.adj_combine_index)
+        reference = model(*args)
+        optimized = model(*args, normalized_graphs=trainer._normalized_graphs)
+        for key in reference:
+            torch.testing.assert_close(optimized[key], reference[key], atol=1e-6, rtol=1e-5)
+        old_loss = sum(v.square().mean() for v in reference.values())
+        new_loss = sum(v.square().mean() for v in optimized.values())
+        for actual, expected in zip(torch.autograd.grad(new_loss, (features, model.decode_gcn.gc1.lin.weight)),
+                                    torch.autograd.grad(old_loss, (features, model.decode_gcn.gc1.lin.weight))):
+            torch.testing.assert_close(actual, expected, atol=1e-6, rtol=1e-5)
+
+    def test_refine_labels_bounds_and_optional_outputs(self):
+        a = example()
+        a.obsm["spatial"] = np.arange(a.n_obs)[:, None]
+        self.assertEqual(len(SAGE.refine_label(a, 999, "pre_domain")), a.n_obs)
+        m = SAGE.SAGE(a, epochs=1, store_reconstruction=False, profile=True)
+        out = m.train()
+        self.assertNotIn("emb_rec_att", out.obsm)
+        self.assertGreater(m.training_profile["forward"], 0)
+
+    def test_gene_correlation_dense_and_sparse(self):
+        a = example()
+        column = np.ones(a.n_obs, dtype=np.float32)
+        a.X[:, 0] = column
+        b = a.copy()
+        b.X = sp.csr_matrix(b.X)
+        for method in ("pearson", "cosine"):
+            SAGE.compute_gene_topic_corr(a, method=method, block_size=13)
+            SAGE.compute_gene_topic_corr(b, method=method, block_size=11)
+            np.testing.assert_allclose(a.varm["gene_topic_corr"], b.varm["gene_topic_corr"], atol=1e-12)
+            self.assertTrue(np.isfinite(a.varm["gene_topic_corr"]).all())
+        SAGE.compute_gene_topic_corr(a)
+        np.testing.assert_allclose(a.varm["gene_topic_corr"][1, 0],
+                                   np.corrcoef(a.X[:, 1], a.obsm["W_nmf"][:, 0])[0, 1])
+
+    def test_candidate_consensus_and_subset_csr(self):
+        a = example()
+        a.obsm["spatial"] = np.random.default_rng(12).random((a.n_obs, 2))
+        SAGE.consensus_clustering(a, method="kmeans", resolution_range=(2, 5),
+                                  refinement=False, consensus_mode="candidate", consensus_k=5, block_size=4)
+        SAGE.optimize_graph_topology(a, candidate_k=5, block_size=4)
+        order = np.arange(a.n_obs)[::-2].copy()
+        sub = a[order].copy()
+        for name in ("consensus_freq", "adj_opt", "adj_feat"):
+            self.assertTrue(sp.issparse(sub.obsp[name]))
+            np.testing.assert_array_equal(sub.obsp[name].toarray(), a.obsp[name][order][:, order].toarray())
+        SAGE.SAGE(sub, epochs=1, store_reconstruction=False).train()
