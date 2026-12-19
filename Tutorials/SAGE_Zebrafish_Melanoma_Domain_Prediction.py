@@ -36,9 +36,9 @@ if not os.path.exists(output_process_dir):
 if not os.path.exists(output_result_dir):
     os.makedirs(output_result_dir)
     
-feature_bc_matrix_path = file_fold + f"\\filtered_feature_bc_matrix.h5"
-pos_path = file_fold + f"\\tissue_positions_list.csv.gz"
-img_path =  file_fold + f"\\image.tif.gz"
+feature_bc_matrix_path = Path(file_fold) / "filtered_feature_bc_matrix.h5"
+pos_path = Path(file_fold) / "tissue_positions_list.csv.gz"
+img_path =  Path(file_fold) / "image.tif.gz"
 
 adata = sc.read_10x_h5(feature_bc_matrix_path)
 positions = pd.read_csv(pos_path, header=None)
@@ -124,7 +124,7 @@ plt.savefig(f"{output_result_dir}/ZM_cut_plot.png",bbox_inches='tight', dpi=1200
 plt.show()
 
 # Run SAGE
-model = SAGE.SAGE(adata, device=device, epochs=800)
+model = SAGE.SAGE(adata, device=device, epochs=int(os.environ.get("SAGE_EPOCHS", "800")))
 adata = model.train()
 
 # Domain clustering

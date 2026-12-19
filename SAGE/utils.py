@@ -12,9 +12,6 @@ from sklearn.metrics.pairwise import cosine_similarity
 import matplotlib.pyplot as plt
 import umap
 import scanpy as sc
-import ot
-import rpy2.robjects as robjects
-import rpy2.robjects.numpy2ri
 import time
 import os
 import re
@@ -24,8 +21,11 @@ def mclust_R(adata, data, num_cluster, modelNames='EEE', random_seed=_seeds.DEFA
     Clustering using the mclust algorithm.
     The parameters are the same as those in the R package mclust.
     """
-    np.random.seed(random_seed)
-
+    try:
+        from rpy2 import robjects
+        from rpy2.robjects import numpy2ri
+    except (ImportError, OSError, ValueError) as error:
+        raise RuntimeError("Mclust requires R, the R mclust package, and SAGE's mclust extra.") from error
     robjects.r.library("mclust")
     r_random_seed = robjects.r['set.seed']
     r_random_seed(random_seed)
@@ -34,7 +34,7 @@ def mclust_R(adata, data, num_cluster, modelNames='EEE', random_seed=_seeds.DEFA
         "function(data, G, modelNames) mclust::Mclust(data, G = G, modelNames = modelNames)"
     )
     
-    r_data = rpy2.robjects.numpy2ri.converter.py2rpy(np.asarray(data))
+    r_data = numpy2ri.converter.py2rpy(np.asarray(data))
     res = rmclust(r_data, num_cluster, modelNames)
     mclust_res = np.array(res.rx2("classification"))
 
@@ -205,6 +205,10 @@ def fit_rf_and_extract_importance(adata):
     
     # Get domain label (pre-cluster label)
     y = adata.obs["pre_domain"]
+    if W_filtered.shape[1] == 0:
+        raise ValueError("No NMF topic passed Moran's I. Lower moran_threshold or adjust n_topics.")
+    if y.isna().any():
+        raise ValueError("pre_domain contains missing labels.")
 
     # Fit random forest model
     model = RandomForestClassifier(n_estimators=100, random_state=_seeds.DEFAULT_SEED)
@@ -1019,9 +1023,12 @@ def match_domain_to_topic(adata, useref="domain", topic_key="W_nmf"):
             corr, _ = pearsonr(domain_one_hot, topic_prob_vec)
             corrs.append(corr)
 
-        best_topic_idx = int(np.argmax(corrs))
+        finite = np.isfinite(corrs)
+        if not finite.any():
+            continue
+        best_topic_idx = int(np.argmax(np.where(finite, corrs, -np.inf)))
         domain_mapping_topic[domain] = f"Topic_{best_topic_idx}"
-        adata.uns["domain_mapping_topic"] = domain_mapping_topic
+    adata.uns["domain_mapping_topic"] = domain_mapping_topic
 
     return domain_mapping_topic
 

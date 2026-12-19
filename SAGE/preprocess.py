@@ -1,5 +1,5 @@
 from . import _seeds
-from ._graphs import cosine_topk, pairwise, spatial_neighbors
+from ._graphs import cosine_topk, pairwise, spatial_neighbors, stable_topk
 import os
 import torch
 import random
@@ -44,7 +44,7 @@ def optimize_cut_adj_matrix(adata, threshold=0.2, min_neighbors=1):
     adj = pairwise(adata, "adj").tocsr()
     consensus = pairwise(adata, "consensus_freq")
     edges = sp.triu(adj, k=1).tocoo()
-    scores = np.asarray(consensus[edges.row, edges.col]).ravel()
+    scores = np.asarray(consensus[edges.row, edges.col]).ravel() if edges.nnz else np.empty(0)
     degree = np.diff(adj.indptr).copy()
     cut_spots = np.zeros(adj.shape[0], dtype=int)
     retained = np.ones(edges.nnz, dtype=bool)
@@ -80,10 +80,9 @@ def construct_interaction_by_feat(adata, n_neighbors=7, *, feature_rep="X_pca", 
             raise ValueError(f"Missing adata.obsm[{feature_rep!r}] for feature graph construction.")
         embedding = adata.obsm[feature_rep]
     top_neighbors = cosine_topk(embedding, candidate_k, block_size)
-    return _add_feature_edges(
-        pairwise(adata, base_graph), pairwise(adata, "consensus_freq"),
-        top_neighbors, n_neighbors,
-    )
+    n = adata.n_obs
+    base_adj = sp.csr_matrix((n, n)) if base_graph is None else pairwise(adata, base_graph)
+    return _add_feature_edges(base_adj, pairwise(adata, "consensus_freq"), top_neighbors, n_neighbors)
 
 
 def _add_feature_edges(adj, consensus, top_neighbors, max_added_degree):
@@ -102,8 +101,11 @@ def _add_feature_edges(adj, consensus, top_neighbors, max_added_degree):
             row = consensus[i]
             scores = row
             strong = set(np.flatnonzero(row == 1)) - {i}
-            eligible = np.argsort(-row, kind="stable")
-            eligible = eligible[eligible != i]
+            eligible = ()
+            if len(strong) < k:
+                ranking = np.array(row, dtype=float)
+                ranking[i] = -np.inf
+                eligible = stable_topk(ranking, k)
         allowed = strong if len(strong) >= k else strong | set(eligible[:k])
         ranked = sorted(allowed.intersection(neighbors), key=lambda j: (-scores[j], j))
         for j in ranked:
@@ -122,7 +124,7 @@ def _add_feature_edges(adj, consensus, top_neighbors, max_added_degree):
 
 def optimize_add_adj_matrix(adj_matrix, pairwise_probabilities, cosine_sim_matrix, max_edges_per_spot):
     """Compatibility entry point for callers with a precomputed cosine matrix."""
-    scores = cosine_sim_matrix.copy()
+    scores = cosine_sim_matrix.astype(float, copy=True)
     np.fill_diagonal(scores, -np.inf)
     top_neighbors = np.argsort(-scores, axis=1, kind="stable")[:, :min(7, max(0, scores.shape[0] - 1))]
     return _add_feature_edges(adj_matrix, pairwise_probabilities, top_neighbors, max_edges_per_spot)
@@ -158,8 +160,14 @@ def pre_cluster(adata, method="mclust", n_clusters=7, res=1, dims=25, radius=20,
     print(f">>> Clustering labels stored in `adata.obs['pre_domain'] and ['{method}']`.")
     return adata
 
-def topics_selection(adata, n_topics=10):
+def topics_selection(adata, n_topics=10, *, moran_threshold=0.2, rf_drop_fraction=0.1):
 
+    if adata.n_obs < 3:
+        raise ValueError("Moran's I topic selection requires at least three observations.")
+    if not 0 <= rf_drop_fraction < 1:
+        raise ValueError("rf_drop_fraction must be in [0, 1).")
+    if not np.isfinite(adata.obsm["spatial"]).all():
+        raise ValueError("Spatial coordinates must be finite.")
     sc.pp.neighbors(
         adata, use_rep="spatial", n_neighbors=min(7, adata.n_obs),
         key_added="sage_spatial_neighbors", random_state=_seeds.DEFAULT_SEED,
@@ -186,12 +194,15 @@ def topics_selection(adata, n_topics=10):
 
     print(">>> Step2: Filtering based on Topics Moran's I values...")
     adata, topic_mri_list = utils.calculate_MRI_for_topics(adata)
-    adata = utils.filter_and_update_nmf_topics(adata, topic_mri_list, threshold=0.2)
+    adata = utils.filter_and_update_nmf_topics(adata, topic_mri_list, threshold=moran_threshold)
     
     print(">>> Stpe3: Filtering based on Random Forest importances...")
     sorted_indices, sorted_importance = utils.fit_rf_and_extract_importance(adata)
-    final_topics_list = utils.filter_top_topics_by_importance(adata, threshold=0.1)
+    final_topics_list = utils.filter_top_topics_by_importance(adata, threshold=rf_drop_fraction)
 
+    adata.uns["sage_topic_config"] = {
+        "n_topics": n_topics, "moran_threshold": moran_threshold, "rf_drop_fraction": rf_drop_fraction,
+    }
     print(f">>> {len(final_topics_list)} topics selected !")
 
     print(">>> adata.obsm['W_nmf'], adata.varm['H_nmf'] generate!")
@@ -505,15 +516,11 @@ def optimize_graph_topology(
 
     # ----- Step 2: Construct feature-based graph -----
     max_added_degree = n_neig_feat if max_added_degree is None else max_added_degree
-    if feature_base == "independent":
-        adata.obsp["sage_empty_graph"] = sp.csr_matrix(adj_opt.shape, dtype=adj_opt.dtype)
-    base_key = {"original": "adj", "pruned": "adj_opt", "independent": "sage_empty_graph"}[feature_base]
+    base_key = {"original": "adj", "pruned": "adj_opt", "independent": None}[feature_base]
     adj_feat, opt_info_2 = construct_interaction_by_feat(
         adata, n_neighbors=max_added_degree, feature_rep=feature_rep,
         candidate_k=candidate_k, base_graph=base_key, block_size=block_size,
     )
-    if feature_base == "independent":
-        del adata.obsp["sage_empty_graph"]
     adata.obsp["adj_feat"] = adj_feat
     adata.uns["sage_graph_config"] = {
         "spatial_neighbors": n_neig_coord, "cut_threshold": cut_side_thr,

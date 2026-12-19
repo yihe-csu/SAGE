@@ -15,39 +15,44 @@ Using `SAGE` you can do:
 * **Discover functional gene modules and spatial co-expression patterns** for biological interpretation.
 
 
-## Installation 
+## Installation
 
-The installation was tested on a machine with a 40-core Intel(R) Xeon(R) Silver 4210R CPU, 128GB of RAM, and an NVIDIA 3060Ti GPU with 4GB of RAM, using Python 3.12.5, Scanpy 1.10.2, PyTorch 2.4.0. If possible, please run SAGE on CUDA.
+Create a Python 3.12 environment and install from the repository root.
 
-
-
-### Step1. Install SAGE in the virtual environment by conda
-
-- First, install conda: https://docs.anaconda.com/anaconda/install/index.html
-- Then, create a envs named SAGE with python 3.12.5
-
-```
-conda create -n SAGE python=3.12.5
-conda activate SAGE
+```sh
+conda create -n sage python=3.12
+conda activate sage
+python -m pip install .
 ```
 
-### Step2.  Install dependency packages
+For CUDA, install a compatible PyTorch build before installing SAGE. The training API accepts
+`device="cpu"` and `device="cuda"`. Leiden and KMeans run without R. The Mclust tutorials
+require R with the `mclust` R package, plus `python -m pip install ".[mclust]"`.
+Configure `R_HOME` before launching Python if rpy2 cannot locate R. Louvain requires
+`python -m pip install ".[louvain]"`.
 
-you can install the dependency packages using `pip` by:
+## Training and benchmarking
 
-```
-pip install -r requirements.txt
-```
-
-### Step3.  Install SAGE
-
-```
-pip install setuptools==58.2.0
-python setup.py build
-python setup.py install
-```
-
-Here, the environment configuration is completed！
+- Record the seed, device, package versions, sample, and graph settings in every run.
+  Compare model variants using the same preprocessed observations and gene and edge sets.
+- `consensus_clustering(..., consensus_mode="candidate")` restricts co-assignment
+  calculations to spatial and expression neighbors. The default `"full"` computes the
+  full consensus graph in row blocks.
+- `optimize_graph_topology(..., feature_rep="topic", candidate_k=15,
+  max_added_degree=10, feature_base="independent")` enables a separate topic-based feature
+  graph. The defaults use PCA and build on the original spatial graph.
+- New observation-pair matrices are stored under `adata.obsp`. The model reads legacy
+  square matrices in `adata.obsm`. Rebuild legacy graphs before subsetting or reordering.
+- `SAGE(..., swav_weight=1)` enables differentiable SwAV. It is opt-in. The
+  `activation="relu"`, `negative_edge_weight`, and `attention_balance="global"` settings
+  can be evaluated independently. `lamda1` and `lamda2` set base reconstruction and
+  attention weights.
+- Set `store_reconstruction=False` to return embeddings and attention without storing
+  reconstructed gene matrices. For timing, `profile=True` records forward, loss and
+  backward/update durations on the trainer.
+- Set `SAGE_BASE_PATH` to locate the tutorials' `Dataset` directory and choose a local
+  `Result` directory. Set `SAGE_EPOCHS` for quick tutorial runs. Run regression tests with
+  `python -m unittest discover -s tests`.
 
 ## Tutorials
 

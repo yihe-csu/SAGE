@@ -5,7 +5,24 @@ import os
 import numpy as np
 import re
 import seaborn as sns
+from anndata import AnnData
 
+def _plot_inputs(adata, genes=()):
+    """Keep only columns and coordinates required by spatial plotting."""
+    genes = list(dict.fromkeys(genes))
+    panel = adata[:, genes]
+    data = AnnData(
+        X=panel.X.copy() if genes else None,
+        obs=adata.obs.copy(),
+        var=panel.var.copy(),
+        obsm={"spatial": adata.obsm["spatial"]},
+    )
+    if "spatial" in adata.uns:
+        data.uns["spatial"] = adata.uns["spatial"]
+    return data
+
+
+@plt.rc_context()
 def visualize_topics(adata, 
                      n_top_topics=None,
                      spot_size=150, 
@@ -22,17 +39,17 @@ def visualize_topics(adata,
     plt.rcParams["font.size"] = fontsize      # Set global font size
     plt.rcParams["font.family"] = "Arial"     # Set global font to Arial
     
-    adata_plot = adata.copy()
+    adata_plot = _plot_inputs(adata)
 
-    W = adata_plot.obsm["W_nmf"] 
+    W = adata.obsm["W_nmf"]
 
     for i in range(W.shape[1]):  # Iterate all topics
         adata_plot.obs[f"Topic_{i}"] = W[:, i]
 
-    if "topic_mri_list" not in adata_plot.uns:
+    if "topic_mri_list" not in adata.uns:
         raise ValueError("topic_mri_list not found in adata.uns. Please run `calculate_MRI_for_topics` first.")
 
-    topic_mri_list = adata_plot.uns["topic_mri_list"]
+    topic_mri_list = adata.uns["topic_mri_list"]
     # Select top n_top_topics topics
     if n_top_topics is not None:
         topic_mri_list = topic_mri_list[:n_top_topics]
@@ -44,7 +61,7 @@ def visualize_topics(adata,
 
         if 'spatial' in adata.uns:
             sc.pl.spatial(
-                adata, 
+                adata_plot,
                 color=[f"Topic_{int(topic[0])}"], 
                 img_key=None,
                 spot_size=spot_size, 
@@ -57,7 +74,7 @@ def visualize_topics(adata,
             )
         else:
             sc.pl.spatial(
-                adata, 
+                adata_plot,
                 color=[f"Topic_{int(topic[0])}"], 
                 title=topic_title, 
                 cmap="inferno", 
@@ -78,12 +95,13 @@ def visualize_topics(adata,
             plt.close()
 
 
+@plt.rc_context()
 def visualize_filtered_topics_by_mri(adata, n_top_topics=None, spot_size=150, out_dir=None):
 
-    adata_plot = adata.copy()
-    filtered_W = adata_plot.obsm["W_nmf_filtered"]
+    adata_plot = _plot_inputs(adata)
+    filtered_W = adata.obsm["W_nmf_filtered"]
 
-    if "filtered_topic_mri_list" not in adata_plot.uns:
+    if "filtered_topic_mri_list" not in adata.uns:
         raise ValueError("filtered_topic_mri_list not found in adata.uns. Please run `filter_and_update_nmf_topics` first.")
     filtered_topic_mri_list = adata.uns["filtered_topic_mri_list"]
 
@@ -119,7 +137,7 @@ def visualize_filtered_topics_by_mri(adata, n_top_topics=None, spot_size=150, ou
                     os.makedirs(output_result_dir)
         
                 plt.savefig(
-                    f"{output_result_dir}\\Topic_{int(topic[0])}_MRI_ {topic[1]}.png",
+                    f"{output_result_dir}/Topic_{int(topic[0])}_MRI_ {topic[1]}.png",
                     dpi=600, bbox_inches='tight'
                 )
                 plt.close()  # Close current figure to avoid overlap
@@ -143,7 +161,7 @@ def visualize_filtered_topics_by_mri(adata, n_top_topics=None, spot_size=150, ou
                     os.makedirs(output_result_dir)
         
                 plt.savefig(
-                    f"{output_result_dir}\\Topic_{int(topic[0])}_MRI_ {topic[1]:.2f}.png",
+                    f"{output_result_dir}/Topic_{int(topic[0])}_MRI_ {topic[1]:.2f}.png",
                     dpi=600, bbox_inches='tight'
                 )
                 plt.close()  # Close current figure to avoid overlap
@@ -174,6 +192,7 @@ def visualize_topics_imp(adata, figsize=(10, 6)):
     plt.tight_layout()
     plt.show()
 
+@plt.rc_context()
 def visualize_filtered_topics_by_RF(
     adata, 
     spot_size=150, 
@@ -189,7 +208,7 @@ def visualize_filtered_topics_by_RF(
     plt.rcParams["font.size"] = fontsize      # Set global font size
     plt.rcParams["font.family"] = "Arial"     # Set global font to Arial
     
-    adata_plot = adata.copy()
+    adata_plot = _plot_inputs(adata)
 
     sorted_indices_imp = adata.uns["sorted_indices_imp"]
     sorted_indices = [item[0] for item in sorted_indices_imp]
@@ -199,7 +218,7 @@ def visualize_filtered_topics_by_RF(
     filtered_topic_mri_list = adata.uns["filtered_topic_mri_list"]
     filtered_topics = [item[0] for item in filtered_topic_mri_list]
 
-    filtered_W = adata_plot.obsm["W_nmf_filtered"] 
+    filtered_W = adata.obsm["W_nmf_filtered"]
     
     # Update Scanpy visualization
     top_n = len(adata.uns['final_topics'])  # Select top_n topics to visualize
@@ -215,7 +234,7 @@ def visualize_filtered_topics_by_RF(
 
         if 'spatial' in adata.uns:
             sc.pl.spatial(
-                adata, 
+                adata_plot,
                 color=[f"Topic_{int(filtered_topics[int(top_idx)])}"], 
                 title=topic_title, 
                 img_key=None,
@@ -228,7 +247,7 @@ def visualize_filtered_topics_by_RF(
             )
         else:
             sc.pl.spatial(
-                adata, 
+                adata_plot,
                 color=[f"Topic_{int(filtered_topics[int(top_idx)])}"], 
                 title=topic_title, 
                 cmap="inferno", 
@@ -301,6 +320,7 @@ def plot_scatter_with_regression(adata, x_column, y_column, plot_title, xlabel, 
     plt.show()
 
 
+@plt.rc_context()
 def visualize_top_genes_with_zscore(
     adata, 
     n=25, 
@@ -438,6 +458,7 @@ def visualize_top_genes_with_zscore(
                 plt.close()
 
 
+@plt.rc_context()
 def visualize_top_genes_with_corr(
     adata, 
     n=25, 
@@ -606,6 +627,7 @@ def plot_umap(df):
     plt.show()
 
 
+@plt.rc_context()
 def visualize_genes_with_zscore(
     adata, 
     genes, 
@@ -678,6 +700,7 @@ def visualize_genes_with_zscore(
                 plt.close()
 
 
+@plt.rc_context()
 def plot_marker_genes(
     adata,
     userep="domain",
@@ -698,9 +721,19 @@ def plot_marker_genes(
     plt.rcParams["font.size"] = fontsize      # Set global font size
     plt.rcParams["font.family"] = "Arial"     # Set global font to Arial
 
-    # Ensure domain is int and convert to categorical
-    adata.obs[userep] = adata.obs[userep].astype(int)
-    adata.obs[userep] = adata.obs[userep].astype("category")
+    if userep not in adata.obs:
+        raise KeyError(f"{userep!r} is missing from adata.obs.")
+    domain = str(domain)
+    markers = adata.uns.get("domain_to_genes", {}).get(domain, [])[:n_genes]
+    genes = [gene for gene, _ in markers if gene in adata.var_names]
+    domain_topics = adata.uns.get("domain_mapping_topic")
+    domain_genes = adata.uns.get("domain_to_genes")
+    adata = _plot_inputs(adata, genes)
+    if domain_topics is not None:
+        adata.uns["domain_mapping_topic"] = domain_topics
+    if domain_genes is not None:
+        adata.uns["domain_to_genes"] = domain_genes
+    adata.obs[userep] = adata.obs[userep].astype(str).astype("category")
 
     # Get all unique domains
     unique_domains = adata.obs[userep].cat.categories
@@ -719,7 +752,9 @@ def plot_marker_genes(
             '#154360',  '#145A32'
         ]
 
-        palette_dict = {label: palette[i] for i, label in enumerate(unique_domains)}
+        palette_dict = {label: palette[i % len(palette)] for i, label in enumerate(unique_domains)}
+
+    palette_dict = {str(key): value for key, value in palette_dict.items()}
 
     # Check required fields
     if "domain_mapping_topic" not in adata.uns:
@@ -734,9 +769,9 @@ def plot_marker_genes(
     if topic is None:
         raise ValueError(f"Could not find domain {domain} in adata.uns['domain_to_best_topic']")
     
-    gene_corr_pairs = adata.uns["domain_to_genes"].get(domain, [])
-    gene_list = [gene for gene, _ in gene_corr_pairs][:n_genes]
-    gene_corr = [corr for _, corr in gene_corr_pairs][:n_genes]
+    gene_corr_pairs = [(gene, corr) for gene, corr in markers if gene in adata.var_names]
+    gene_list = [gene for gene, _ in gene_corr_pairs]
+    gene_corr = [corr for _, corr in gene_corr_pairs]
 
     print(f" Domain {domain} → {topic}")
     print(f" Top {n_genes} genes: {gene_list}")
@@ -746,7 +781,7 @@ def plot_marker_genes(
         
         # ---------- Figure 1: domain highlight ----------
         palette = {label: "lightgray" for label in unique_domains}
-        palette[int(domain)] = palette_dict[int(domain)]
+        palette[domain] = palette_dict[domain]
         domain_title = [f"Domain {domain}"] if show_title else ""
         sc.pl.spatial(
             adata,
@@ -820,7 +855,7 @@ def plot_marker_genes(
     )
     
     palette = {label: "lightgray" for label in unique_domains}
-    palette[int(domain)] = palette_dict[int(domain)]
+    palette[domain] = palette_dict[domain]
     domain_title = [f"Domain {domain}"] if show_title else ""
     sc.pl.spatial(
         adata,
@@ -854,27 +889,18 @@ def plot_marker_genes(
         show=False
     )
         
-    # ---------- display: top n_genes ----------
-    title_list = []
-    for top_n, gene in enumerate(gene_list):
-        if gene not in adata.var_names:
-            print(f" gene {gene} not found in adata.var_names, skipping.")
-            continue
-        title_list.append(f"{gene} (Corr:{gene_corr[top_n]:.3f})")
-    
-    sc.pl.spatial(
-        adata,
-        color=gene_list,
-        title=title_list,
-        spot_size=spot_size,
-        frameon=False, 
-        legend_loc=None, 
-        ncols=ncols,
-        colorbar_loc=None, 
-        show=False
-    )
+    gene_axes = []
+    if gene_list:
+        titles = [f"{gene} (Corr: {corr:.3f})" for gene, corr in gene_corr_pairs]
+        gene_axes = sc.pl.spatial(
+            adata, color=gene_list, title=titles if show_title else None,
+            spot_size=spot_size, frameon=False, ncols=ncols,
+            legend_loc=None, colorbar_loc=None, show=False,
+        )
+    return fig, gene_axes
 
 
+@plt.rc_context()
 def plot_topics(
     adata, 
     uns_key="final_topics", 
@@ -900,7 +926,7 @@ def plot_topics(
     labeled_topics = [f"Topic_{idx}" for idx in final_topics]
     
     # Plot
-    sc.pl.spatial(
+    axes = sc.pl.spatial(
         adata,
         img_key=img_key,
         color=labeled_topics,
@@ -912,9 +938,13 @@ def plot_topics(
         legend_loc=legend_loc, 
         colorbar_loc=colorbar_loc, 
         ncols=ncols,
-        show=show
+        show=False
     )
+    if show:
+        plt.show()
+    return axes
 
+@plt.rc_context()
 def plot_neighbors_cut(
     adata,
     img_key=None,
@@ -938,12 +968,12 @@ def plot_neighbors_cut(
     deg_opt = np.array(adj_opt.sum(axis=1)).flatten()
     reduced_neighbors = deg_orig - deg_opt
 
-    # Write to adata.obs
+    adata = _plot_inputs(adata)
     adata.obs["neighbors_cut"] = reduced_neighbors
 
     # Set figure size and plot spatial
     plt.rcParams["figure.figsize"] = figsize
-    sc.pl.spatial(
+    axes = sc.pl.spatial(
         adata,
         img_key=img_key,
         color=["neighbors_cut"],
@@ -952,5 +982,8 @@ def plot_neighbors_cut(
         frameon=frameon,
         legend_loc=legend_loc,
         colorbar_loc=colorbar_loc,
-        show=show
+        show=False
     )
+    if show:
+        plt.show()
+    return axes

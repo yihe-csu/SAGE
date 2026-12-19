@@ -7,7 +7,7 @@ from torch_geometric.nn import GCNConv
 from sklearn.cluster import KMeans
 
 class Encoder_GCN(nn.Module):
-    def __init__(self, in_feat, hidden_feat,out_feat, dropout=0.0, act=F.relu):
+    def __init__(self, in_feat, hidden_feat,out_feat, dropout=0.0, act=None):
         super(Encoder_GCN, self).__init__()
         self.dropout = nn.Dropout(dropout)
         self.act = act
@@ -23,10 +23,12 @@ class Encoder_GCN(nn.Module):
             x = self.gc1.propagate(edges, x=self.gc1.lin(x), edge_weight=weights, size=None)
             if self.gc1.bias is not None:
                 x = x + self.gc1.bias
-        return self.fc1(x)
+        if self.act is not None:
+            x = self.act(x)
+        return self.fc1(self.dropout(x))
     
 class Decoder_GCN(nn.Module):
-    def __init__(self, in_feat, hidden_feat, out_feat, dropout=0.0, act=F.relu):
+    def __init__(self, in_feat, hidden_feat, out_feat, dropout=0.0, act=None):
         super(Decoder_GCN, self).__init__()
         self.dropout = nn.Dropout(dropout)
         self.act = act
@@ -36,6 +38,9 @@ class Decoder_GCN(nn.Module):
 
     def forward(self, x, edge_index_adj, normalized=None):
         x = self.fc1(x)
+        if self.act is not None:
+            x = self.act(x)
+        x = self.dropout(x)
         if normalized is None:
             return self.gc1(x, edge_index_adj)
         edges, weights = normalized
@@ -69,37 +74,31 @@ class AttentionLayer(torch.nn.Module):
         torch.nn.init.xavier_uniform_(self.u_omega)
         
     def forward(self, emb1, emb2):
-        emb = []
-        emb.append(torch.unsqueeze(torch.squeeze(emb1), dim=1))
-        emb.append(torch.unsqueeze(torch.squeeze(emb2), dim=1))
-        self.emb = torch.cat(emb, dim=1)
-        
-        self.v = F.tanh(torch.matmul(self.emb, self.w_omega))
-        self.vu=  torch.matmul(self.v, self.u_omega)
-        self.alpha = F.softmax(torch.squeeze(self.vu) + 1e-6,dim=-1)  
-        
-        emb_combined = torch.matmul(torch.transpose(self.emb,1,2), torch.unsqueeze(self.alpha, -1))
-    
-        return torch.squeeze(emb_combined), self.alpha              
+        views = torch.stack((emb1, emb2), dim=1)
+        scores = (torch.tanh(views @ self.w_omega) @ self.u_omega).squeeze(-1)
+        alpha = F.softmax(scores, dim=1)
+        return (views.transpose(1, 2) @ alpha.unsqueeze(-1)).squeeze(-1), alpha
 
-    
+
 class SAGE_model(nn.Module):
     
-    def __init__(self, dim_in_features,dim_hid_features, dim_out_features, dropout=0.0, act=nn.PReLU()):
+    def __init__(self, dim_in_features,dim_hid_features, dim_out_features, dropout=0.0, act=None, *, activation="none"):
         super().__init__()
         self.dim_in_features = dim_in_features
         self.dim_hid_features = dim_hid_features
         self.dim_out_features = dim_out_features
         self.dropout = dropout
-        self.act = act
-        self.sigm = nn.Sigmoid()
-
-        self.encode_gcn_coord = Encoder_GCN(self.dim_in_features, self.dim_hid_features, self.dim_out_features)
-        self.encode_gcn_feat = Encoder_GCN(self.dim_in_features, self.dim_hid_features, self.dim_out_features)
-
-        self.decode_gcn = Decoder_GCN(self.dim_out_features, self.dim_hid_features, self.dim_in_features)
-
-        self.decode_gcn_att = Decoder_GCN(self.dim_out_features, self.dim_hid_features, self.dim_in_features)
+        if activation not in {"none", "relu"}:
+            raise ValueError("activation must be none or relu.")
+        # Keep the historical PReLU weight in the state dict for older checkpoints.
+        self.act = nn.PReLU() if act is None else act
+        nonlinearity = F.relu if activation == "relu" else None
+        encoder = (self.dim_in_features, self.dim_hid_features, self.dim_out_features)
+        decoder = (self.dim_out_features, self.dim_hid_features, self.dim_in_features)
+        self.encode_gcn_coord = Encoder_GCN(*encoder, dropout=dropout, act=nonlinearity)
+        self.encode_gcn_feat = Encoder_GCN(*encoder, dropout=dropout, act=nonlinearity)
+        self.decode_gcn = Decoder_GCN(*decoder, dropout=dropout, act=nonlinearity)
+        self.decode_gcn_att = Decoder_GCN(*decoder, dropout=dropout, act=nonlinearity)
 
         self.attentionlayer = AttentionLayer(self.dim_out_features,self.dim_out_features)
         
@@ -152,10 +151,13 @@ class SAGE_model(nn.Module):
         loss_feat = F.binary_cross_entropy(feat_prob, torch.ones_like(feat_prob))
         return 0.3 * loss_coord + 0.7 * loss_feat
 
-    def calc_attn_reg(self, results):
-
-        alpha = results['alpha']
-        return torch.mean((alpha - 0.5)**2)  # Force balance between two views
+    def calc_attn_reg(self, results, mode="per_spot"):
+        alpha = results["alpha"]
+        if mode == "global":
+            alpha = alpha.mean(dim=0)
+        elif mode != "per_spot":
+            raise ValueError("attention_balance must be per_spot or global.")
+        return (alpha - 0.5).square().mean()
 
 def _balanced_assignments(log_scores, n_iters):
     """Balance cluster mass to N/K while returning probability rows."""

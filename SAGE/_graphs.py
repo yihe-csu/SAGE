@@ -30,6 +30,17 @@ def spatial_neighbors(positions, count):
     return np.asarray([row[row != i][:k] for i, row in enumerate(candidates)])
 
 
+def stable_topk(scores, k):
+    """Select up to k largest values, resolving boundary ties by index."""
+    if k == 0:
+        return np.empty(0, dtype=np.intp)
+    cutoff = np.partition(scores, len(scores) - k)[len(scores) - k]
+    above = np.flatnonzero(scores > cutoff)
+    ties = np.flatnonzero(scores == cutoff)[:k - len(above)]
+    indices = np.concatenate((above, ties))
+    return indices[np.lexsort((indices, -scores[indices]))]
+
+
 def cosine_topk(embedding, count, block_size=256):
     """Exact cosine search using a bounded query block and stable tie order."""
     if count < 1 or block_size < 1:
@@ -43,5 +54,6 @@ def cosine_topk(embedding, count, block_size=256):
         stop = min(start + block_size, n)
         scores = cosine_similarity(embedding[start:stop], embedding)
         scores[np.arange(stop - start), np.arange(start, stop)] = -np.inf
-        result[start:stop] = np.argsort(-scores, axis=1, kind="stable")[:, :k]
+        for offset, row in enumerate(scores):
+            result[start + offset] = stable_topk(row, k)
     return result

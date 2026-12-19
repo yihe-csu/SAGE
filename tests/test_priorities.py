@@ -128,3 +128,46 @@ class EfficiencyTests(TestCase):
             self.assertTrue(sp.issparse(sub.obsp[name]))
             np.testing.assert_array_equal(sub.obsp[name].toarray(), a.obsp[name][order][:, order].toarray())
         SAGE.SAGE(sub, epochs=1, store_reconstruction=False).train()
+
+class OptionTests(TestCase):
+    def test_attention_preserves_singleton_dimensions(self):
+        for n, d in [(1, 4), (4, 1), (1, 1)]:
+            x = torch.ones((n, d))
+            out, alpha = SAGE.AttentionLayer(d, d)(x, x)
+            self.assertEqual(out.shape, x.shape)
+            self.assertEqual(alpha.shape, (n, 2))
+            torch.testing.assert_close(out, x)
+
+    def test_optional_training_and_graph_parameters(self):
+        a = example()
+        a.obsm["spatial"] = np.random.default_rng(15).random((a.n_obs, 2))
+        a.obsm["W_nmf_norm"] = a.obsm["W_nmf"]
+        SAGE.consensus_clustering(a, method="kmeans", resolution_range=(2, 5), refinement=False)
+        SAGE.optimize_graph_topology(a, feature_rep="topic", feature_base="independent",
+                                     max_added_degree=3, candidate_k=6)
+        self.assertTrue((np.diff(a.obsp["adj_feat"].indptr) <= 3).all())
+        trainer = SAGE.SAGE(a, epochs=2, activation="relu", dropout=0.1, swav_weight=1.,
+                            negative_edge_weight=0.2, attention_balance="global", lamda1=3, lamda2=2)
+        out = trainer.train()
+        self.assertTrue(np.isfinite(out.obsm["emb_latent_att"]).all())
+        self.assertEqual(trainer.get_dynamic_weights(0)["recon"], 3)
+        self.assertEqual(trainer.get_dynamic_weights(0)["att"], 2)
+
+    def test_marker_plot_with_named_domain_preserves_input(self):
+        import matplotlib.pyplot as plt
+        a = example()
+        a.obsm["spatial"] = np.random.default_rng(75).random((a.n_obs, 2))
+        a.obs["domain"] = ["first" if i % 2 else "second" for i in range(a.n_obs)]
+        a.obs["Topic_0"] = a.obsm["W_nmf"][:, 0]
+        a.uns["domain_mapping_topic"] = {"first": "Topic_0"}
+        a.uns["domain_to_genes"] = {"first": [(a.var_names[0], 0.9)]}
+        saved_obs = a.obs.copy()
+        font_size = plt.rcParams["font.size"]
+        try:
+            fig, axes = SAGE.plot.plot_marker_genes(a, domain="first", fontsize=19)
+            self.assertEqual(len(fig.axes), 3)
+            self.assertTrue(axes)
+            self.assertTrue(a.obs.equals(saved_obs))
+            self.assertEqual(plt.rcParams["font.size"], font_size)
+        finally:
+            plt.close("all")

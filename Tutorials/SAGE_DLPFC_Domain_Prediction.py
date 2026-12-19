@@ -42,9 +42,13 @@ adata.var_names_make_unique()
 adata.raw =adata.copy()
 
 # add ground_truth
-df_meta = pd.read_csv(file_fold + '/metadata.tsv', sep='\t')
+df_meta = pd.read_csv(Path(file_fold) / 'metadata.tsv', sep='\t')
 df_meta_layer = df_meta['layer_guess']
-adata.obs['ground_truth'] = df_meta_layer.values
+barcode_column = 'barcode' if 'barcode' in df_meta.columns else df_meta.columns[0]
+metadata = df_meta.set_index(barcode_column, verify_integrity=True)
+if not adata.obs_names.isin(metadata.index).all():
+    raise ValueError('Some expression barcodes are missing from metadata.tsv.')
+adata.obs['ground_truth'] = metadata.loc[adata.obs_names, df_meta_layer.name].to_numpy()
 adata = adata[~pd.isnull(adata.obs['ground_truth'])] # filter out NA nodes
 
 # Expression data preprocessing
@@ -119,7 +123,7 @@ plt.savefig(f"{output_result_dir}/DLPFC_151673_cut_plot.png",bbox_inches='tight'
 plt.show()
 
 # Run SAGE
-model = SAGE.SAGE(adata, device=device, epochs=800)
+model = SAGE.SAGE(adata, device=device, epochs=int(os.environ.get("SAGE_EPOCHS", "800")))
 adata = model.train()
 
 # Domain clustering

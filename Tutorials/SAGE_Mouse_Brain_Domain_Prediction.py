@@ -38,7 +38,7 @@ if not os.path.exists(output_result_dir):
 
 
 # Read data from input_dir
-adata = sc.read_h5ad(file_fold+'\\filtered_feature_bc_matrix.h5ad')
+adata = sc.read_h5ad(Path(file_fold) / "filtered_feature_bc_matrix.h5ad")
 adata.var_names_make_unique()
 adata.obs.index = adata.obs.index + "_" + adata.obs.groupby(adata.obs.index).cumcount().astype(str)
 
@@ -115,7 +115,7 @@ plt.savefig(f"{output_result_dir}/MB_cut_plot.png",bbox_inches='tight', dpi=1200
 plt.show()
 
 # Run SAGE
-model = SAGE.SAGE(adata, device=device, epochs=800)
+model = SAGE.SAGE(adata, device=device, epochs=int(os.environ.get("SAGE_EPOCHS", "800")))
 adata = model.train()
 
 # Domain clustering

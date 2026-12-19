@@ -5,9 +5,9 @@ from time import perf_counter
 import torch
 import numpy as np
 import torch.nn.functional as F
-import scanpy as sc
 from tqdm import tqdm
 from torch_geometric.nn.conv.gcn_conv import gcn_norm
+from torch_geometric.utils import negative_sampling
 from .preprocess import preprocess_adj, get_feature, fix_seed
 from .model import SAGE_model, SwAVLoss
 
@@ -47,6 +47,10 @@ class SAGE():
         store_reconstruction=True,
         profile=False,
         log_every=10,
+        activation="none",
+        dropout=0.0,
+        negative_edge_weight=0.0,
+        attention_balance="per_spot",
     ):
         if "pre_domain" not in adata.obs:
             raise ValueError("Missing adata.obs['pre_domain']. Run consensus_clustering first.")
@@ -74,6 +78,18 @@ class SAGE():
         self.store_reconstruction = store_reconstruction
         self.profile = profile
         self.log_every = log_every
+        if not 0 <= dropout < 1 or negative_edge_weight < 0 or min(lamda1, lamda2) < 0:
+            raise ValueError("Expected 0 <= dropout < 1 and nonnegative loss weights.")
+        if attention_balance not in {"per_spot", "global"} or activation not in {"none", "relu"}:
+            raise ValueError("Unsupported activation or attention_balance.")
+        if adata.n_obs == 0 or adata.obs["pre_domain"].isna().any():
+            raise ValueError("Training requires observations and a pre_domain label for each.")
+        if min(dim_hid, dim_output) < 1:
+            raise ValueError("Hidden and latent dimensions must be positive.")
+        self.activation = activation
+        self.dropout = dropout
+        self.negative_edge_weight = negative_edge_weight
+        self.attention_balance = attention_balance
         self.n_clusters = adata.obs["pre_domain"].nunique()
         fix_seed(self.random_seed)
 
@@ -83,15 +99,12 @@ class SAGE():
         self.optimizer = None
         self.swav_loss = None
 
-        if 'X_pca' not in adata.obsm.keys():
-            if 'highly_variable' not in self.adata.var.keys():
-                sc.pp.highly_variable_genes(self.adata, flavor="seurat_v3", n_top_genes=3000)
-            sc.pp.pca(self.adata, n_comps=50, mask_var="highly_variable", svd_solver='arpack')
-
         if 'feat' not in self.adata.obsm.keys():
             get_feature(self.adata)
 
-        self.features = torch.FloatTensor(self.adata.obsm['feat'].copy()).to(self.device)
+        self.features = torch.as_tensor(self.adata.obsm["feat"], dtype=torch.float32, device=self.device)
+        if self.features.shape[1] == 0 or not torch.isfinite(self.features).all():
+            raise ValueError("Training requires at least one feature and finite feature values.")
         coord = pairwise(self.adata, "adj_opt")
         feat = pairwise(self.adata, "adj_feat")
         self.adj_combine = coord + feat
@@ -127,11 +140,17 @@ class SAGE():
         dense = neighbors.toarray() if hasattr(neighbors, "toarray") else neighbors
         return torch.as_tensor(dense + np.eye(neighbors.shape[0]), dtype=torch.float32, device=self.device)
 
+    def _new_model(self):
+        return SAGE_model(
+            self.dim_input, self.dim_hid, self.dim_output, dropout=self.dropout,
+            activation=self.activation,
+        ).to(self.device)
+
     def train(self, epochs_t=None):
         if epochs_t is None:
             epochs_t = self.epochs
         if self.model is None:
-            self.model = SAGE_model(self.dim_input, self.dim_hid, self.dim_output, dropout=0.0).to(self.device)
+            self.model = self._new_model()
         if self.optimizer is None:
             self.optimizer = torch.optim.Adam(self.model.parameters(), self.learning_rate, weight_decay=self.weight_decay)
         if epochs_t < 1:
@@ -167,10 +186,21 @@ class SAGE():
                     results["emb_latent_att"], epoch=epoch,
                 )
 
-            self.loss_att = self.model.calc_attn_reg(results)
+            self.loss_att = self.model.calc_attn_reg(results, self.attention_balance)
             self.graph_loss = self.model.calc_graph_loss(
                 results, self._coord_loss_edges, self._feat_loss_edges, edge_index=True
             )
+            if self.negative_edge_weight:
+                negative_edges = negative_sampling(
+                    self.adj_combine_index, num_nodes=self.adata.n_obs,
+                    num_neg_samples=self.adj_combine_index.shape[1], method="sparse",
+                )
+                if negative_edges.numel():
+                    src, dst = negative_edges
+                    z = results["emb_latent_att"]
+                    self.graph_loss = self.graph_loss + self.negative_edge_weight * F.softplus(
+                        (z[src] * z[dst]).sum(dim=1)
+                    ).mean()
             self.loss_recon_coord = F.mse_loss(self.features, results['emb_recon_coord'])
             self.loss_recon_feat = F.mse_loss(self.features, results['emb_recon_feat'])
             self.loss_recon_att = F.mse_loss(self.features, results['emb_recon_att'])
@@ -222,10 +252,10 @@ class SAGE():
         """Dynamic weight calculation by phase"""
         # Basic weight configuration
         weights = {
-            'recon': 10.0,   # Feature reconstruction group
+            'recon': float(self.lamda1),   # Feature reconstruction group
             'graph': 10.0,   # Graph structure
             'kl': 5.0,       # Clustering loss
-            'att': 1.0       # Attention regularization
+            'att': float(self.lamda2)       # Attention regularization
         }
 
         phase = epoch / max_epoch
@@ -246,7 +276,7 @@ class SAGE():
         # Phase 3: 70-100% epochs - Clustering fine-tuning
         else:
             progress = (phase - 0.7) / 0.3
-            weights['recon'] = 5.0 * (1 - progress) + 3.0 * progress
+            weights['recon'] *= 0.5 * (1 - progress) + 0.3 * progress
             weights['graph'] = 8.0 * (1 - 0.5 * progress)
             weights['kl'] = 15.0 * (1 + 0.2 * progress)
 
@@ -258,6 +288,6 @@ class SAGE():
     def load_model(self, path):
         state = torch.load(path, map_location=self.device, weights_only=True)
         if self.model is None:
-            self.model = SAGE_model(self.dim_input, self.dim_hid, self.dim_output, dropout=0.0).to(self.device)
+            self.model = self._new_model()
         self.model.load_state_dict(state)
         self.model.eval()
