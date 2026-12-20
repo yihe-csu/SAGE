@@ -3,6 +3,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.nn.parameter import Parameter
+from torch.utils.checkpoint import checkpoint
 from torch_geometric.nn import GCNConv
 from sklearn.cluster import KMeans
 
@@ -36,17 +37,42 @@ class Decoder_GCN(nn.Module):
         self.fc1 = nn.Linear(in_feat, hidden_feat)
         self.gc1 = GCNConv(hidden_feat, out_feat)
 
-    def forward(self, x, edge_index_adj, normalized=None):
+    def _hidden(self, x):
         x = self.fc1(x)
         if self.act is not None:
             x = self.act(x)
-        x = self.dropout(x)
+        return self.dropout(x)
+
+    def _aggregate(self, x, normalized):
+        edges, weights = normalized
+        return self.gc1.propagate(edges, x=x, edge_weight=weights, size=None)
+
+    def forward(self, x, edge_index_adj, normalized=None):
+        x = self._hidden(x)
         if normalized is None:
             return self.gc1(x, edge_index_adj)
-        edges, weights = normalized
-        # Aggregate hidden channels before the linear map to the wider gene space.
-        x = self.gc1.propagate(edges, x=x, edge_weight=weights, size=None)
+        x = self._aggregate(x, normalized)
         return F.linear(x, self.gc1.lin.weight, self.gc1.bias)
+
+    def reconstruction_mse(self, z, normalized, target, block_size):
+        """Recompute only a block of gene predictions at a time in backward."""
+        hidden = self._aggregate(self._hidden(z), normalized)
+        weight = self.gc1.lin.weight
+        bias = self.gc1.bias
+        total = hidden.new_zeros(())
+        for start in range(0, target.size(1), block_size):
+            genes = slice(start, start + block_size)
+            total = total + checkpoint(
+                _reconstruction_sse, hidden, weight[genes],
+                None if bias is None else bias[genes], target[:, genes],
+                use_reentrant=False, preserve_rng_state=False,
+            )
+        return total / target.numel()
+
+
+def _reconstruction_sse(hidden, weight, bias, target):
+    return F.mse_loss(F.linear(hidden, weight, bias), target, reduction="sum")
+
 
 class InnerProductDecoder(nn.Module):
     def __init__(self):
@@ -82,7 +108,10 @@ class AttentionLayer(torch.nn.Module):
 
 class SAGE_model(nn.Module):
     
-    def __init__(self, dim_in_features,dim_hid_features, dim_out_features, dropout=0.0, act=None, *, activation="none"):
+    def __init__(
+        self, dim_in_features, dim_hid_features, dim_out_features, dropout=0.0, act=None, *,
+        activation="none", activation_scope="both",
+    ):
         super().__init__()
         self.dim_in_features = dim_in_features
         self.dim_hid_features = dim_hid_features
@@ -90,15 +119,18 @@ class SAGE_model(nn.Module):
         self.dropout = dropout
         if activation not in {"none", "relu"}:
             raise ValueError("activation must be none or relu.")
+        if activation_scope not in {"both", "encoder", "decoder"}:
+            raise ValueError("activation_scope must be both, encoder, or decoder.")
         # Keep the historical PReLU weight in the state dict for older checkpoints.
         self.act = nn.PReLU() if act is None else act
-        nonlinearity = F.relu if activation == "relu" else None
+        encoder_act = F.relu if activation == "relu" and activation_scope != "decoder" else None
+        decoder_act = F.relu if activation == "relu" and activation_scope != "encoder" else None
         encoder = (self.dim_in_features, self.dim_hid_features, self.dim_out_features)
         decoder = (self.dim_out_features, self.dim_hid_features, self.dim_in_features)
-        self.encode_gcn_coord = Encoder_GCN(*encoder, dropout=dropout, act=nonlinearity)
-        self.encode_gcn_feat = Encoder_GCN(*encoder, dropout=dropout, act=nonlinearity)
-        self.decode_gcn = Decoder_GCN(*decoder, dropout=dropout, act=nonlinearity)
-        self.decode_gcn_att = Decoder_GCN(*decoder, dropout=dropout, act=nonlinearity)
+        self.encode_gcn_coord = Encoder_GCN(*encoder, dropout=dropout, act=encoder_act)
+        self.encode_gcn_feat = Encoder_GCN(*encoder, dropout=dropout, act=encoder_act)
+        self.decode_gcn = Decoder_GCN(*decoder, dropout=dropout, act=decoder_act)
+        self.decode_gcn_att = Decoder_GCN(*decoder, dropout=dropout, act=decoder_act)
 
         self.attentionlayer = AttentionLayer(self.dim_out_features,self.dim_out_features)
         
@@ -123,6 +155,13 @@ class SAGE_model(nn.Module):
                 emb_recon_att=self.decode_gcn_att(emb_latent_att, adj_combine_ei, combined),
             )
         return results
+
+    def reconstruction_losses(self, outputs, normalized_graphs, target, block_size):
+        decoders = (self.decode_gcn, self.decode_gcn, self.decode_gcn_att)
+        return tuple(
+            decoder.reconstruction_mse(outputs[f"emb_latent_{view}"], graph, target, block_size)
+            for view, decoder, graph in zip(("coord", "feat", "att"), decoders, normalized_graphs)
+        )
 
     def bce_loss(self, adj_reconstructed, adj_original):
   
@@ -194,6 +233,7 @@ class SwAVLoss(nn.Module):
         self.update_interval = update_interval
         self.random_seed = random_seed
         self.current_epoch = 0
+        self._last_refresh_epoch = None
         self.kmeans = None
         self.register_buffer("centers", None, persistent=False)
 
@@ -204,11 +244,20 @@ class SwAVLoss(nn.Module):
         self.centers = torch.as_tensor(self.kmeans.cluster_centers_, device=z.device)
 
     def _should_update_clusters(self, epoch):
-        return self.centers is None or (epoch is not None and epoch % self.update_interval == 0)
+        if self.centers is None:
+            return True
+        if epoch is None:
+            return False
+        return (
+            self._last_refresh_epoch is None
+            or epoch < self.current_epoch
+            or epoch - self._last_refresh_epoch >= self.update_interval
+        )
 
     def forward(self, z1, z2, z3, epoch=None):
         if self._should_update_clusters(epoch):
             self.fit_kmeans(z3)
+            self._last_refresh_epoch = epoch
         logits1 = -torch.cdist(z1.float(), self.centers) / self.temperature
         logits2 = -torch.cdist(z2.float(), self.centers) / self.temperature
         with torch.no_grad():

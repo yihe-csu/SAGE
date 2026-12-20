@@ -169,7 +169,7 @@ plt.rcParams['font.size'] = 10
 labels_true = adata.obs["ground_truth"]
 labels_pred = adata.obs["domain"]
 NMI = metrics.normalized_mutual_info_score(labels_true, labels_pred)
-ARI = metrics.adjusted_mutual_info_score(labels_true, labels_pred)
+ARI = metrics.adjusted_rand_score(labels_true, labels_pred)
 fig, axes = plt.subplots(1, 2, figsize=(10, 5))
 sc.pl.spatial(adata, 
             img_key = None, 

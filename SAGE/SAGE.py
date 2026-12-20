@@ -1,6 +1,7 @@
 from . import _seeds
 from ._graphs import pairwise
 from functools import cached_property
+from numbers import Integral
 from time import perf_counter
 import torch
 import numpy as np
@@ -51,6 +52,12 @@ class SAGE():
         dropout=0.0,
         negative_edge_weight=0.0,
         attention_balance="per_spot",
+        reconstruction_block_size=None,
+        swav_warmup_epochs=0,
+        swav_ramp_epochs=0,
+        swav_update_interval=10,
+        swav_temperature=0.05,
+        activation_scope="both",
     ):
         if "pre_domain" not in adata.obs:
             raise ValueError("Missing adata.obs['pre_domain']. Run consensus_clustering first.")
@@ -69,13 +76,34 @@ class SAGE():
         self.random_seed = random_seed
         self.lamda1 = lamda1
         self.lamda2 = lamda2
-        if swav_weight < 0 or (max_grad_norm is not None and max_grad_norm <= 0):
+        if not np.isfinite(swav_weight) or swav_weight < 0 or (
+            max_grad_norm is not None and (not np.isfinite(max_grad_norm) or max_grad_norm <= 0)
+        ):
             raise ValueError("swav_weight must be nonnegative and max_grad_norm positive or None.")
+        if (
+            not all(isinstance(value, Integral) for value in (
+                swav_warmup_epochs, swav_ramp_epochs, swav_update_interval
+            ))
+            or min(swav_warmup_epochs, swav_ramp_epochs) < 0
+            or swav_update_interval < 1
+            or not np.isfinite(swav_temperature)
+            or swav_temperature <= 0
+        ):
+            raise ValueError("Invalid SwAV warmup, ramp, update interval, or temperature.")
         self.swav_weight = swav_weight
+        self.swav_warmup_epochs = swav_warmup_epochs
+        self.swav_ramp_epochs = swav_ramp_epochs
+        self.swav_update_interval = swav_update_interval
+        self.swav_temperature = swav_temperature
         if log_every < 1:
             raise ValueError("log_every must be positive.")
         self.max_grad_norm = max_grad_norm
         self.store_reconstruction = store_reconstruction
+        if reconstruction_block_size is not None and (
+            not isinstance(reconstruction_block_size, Integral) or reconstruction_block_size < 1
+        ):
+            raise ValueError("reconstruction_block_size must be a positive integer or None.")
+        self.reconstruction_block_size = reconstruction_block_size
         self.profile = profile
         self.log_every = log_every
         if not 0 <= dropout < 1 or negative_edge_weight < 0 or min(lamda1, lamda2) < 0:
@@ -86,7 +114,10 @@ class SAGE():
             raise ValueError("Training requires observations and a pre_domain label for each.")
         if min(dim_hid, dim_output) < 1:
             raise ValueError("Hidden and latent dimensions must be positive.")
+        if activation_scope not in {"both", "encoder", "decoder"}:
+            raise ValueError("Unsupported activation_scope.")
         self.activation = activation
+        self.activation_scope = activation_scope
         self.dropout = dropout
         self.negative_edge_weight = negative_edge_weight
         self.attention_balance = attention_balance
@@ -143,25 +174,44 @@ class SAGE():
     def _new_model(self):
         return SAGE_model(
             self.dim_input, self.dim_hid, self.dim_output, dropout=self.dropout,
-            activation=self.activation,
+            activation=self.activation, activation_scope=self.activation_scope,
         ).to(self.device)
 
-    def train(self, epochs_t=None):
+    def _forward(self, *, reconstruct):
+        return self.model(
+            self.features, self.adj_edge_index, self.adj_feat_edge_index, self.adj_combine_index,
+            normalized_graphs=self._normalized_graphs, reconstruct=reconstruct,
+        )
+
+    def _swav_multiplier(self, epoch):
+        if epoch < self.swav_warmup_epochs:
+            return 0.
+        if self.swav_ramp_epochs:
+            remaining = epoch - self.swav_warmup_epochs + 1
+            return self.swav_weight * min(1., remaining / self.swav_ramp_epochs)
+        return self.swav_weight
+
+    def train(self, epochs_t=None, *, checkpoint_epochs=()):
+        """Fit and optionally retain fused embeddings at 1-based training epochs."""
         if epochs_t is None:
             epochs_t = self.epochs
+        if epochs_t < 1:
+            raise ValueError("epochs must be positive.")
+        checkpoints = set(checkpoint_epochs)
+        if any(not isinstance(epoch, Integral) or not 1 <= epoch <= epochs_t for epoch in checkpoints):
+            raise ValueError("checkpoint_epochs must be integers in [1, epochs].")
+        self.embedding_checkpoints = {}
         if self.model is None:
             self.model = self._new_model()
         if self.optimizer is None:
             self.optimizer = torch.optim.Adam(self.model.parameters(), self.learning_rate, weight_decay=self.weight_decay)
-        if epochs_t < 1:
-            raise ValueError("epochs must be positive.")
-        if self.swav_weight and self.swav_loss is None:
-            self.swav_loss = SwAVLoss(n_clusters=self.n_clusters, random_seed=self.random_seed)
         print(">>> SAGE model construction completed, training begins.")
 
         self.model.train()
         epoch_bar = tqdm(range(epochs_t), desc="Training Progress", dynamic_ncols=True)
-        timing = self.training_profile = {"forward": 0., "loss": 0., "backward_step": 0.}
+        timing = self.training_profile = {
+            "forward": 0., "loss": 0., "reconstruction": 0., "backward_step": 0.,
+        }
 
         def timestamp():
             if not self.profile:
@@ -170,17 +220,23 @@ class SAGE():
                 torch.cuda.synchronize(self.device)
             return perf_counter()
 
+        block_size = self.reconstruction_block_size
+        use_blocks = block_size is not None and block_size < self.dim_input and self._normalized_graphs is not None
         for epoch in epoch_bar:
             start = timestamp()
-            results = self.model(
-                self.features, self.adj_edge_index, self.adj_feat_edge_index, self.adj_combine_index,
-                normalized_graphs=self._normalized_graphs,
-            )
+            results = self._forward(reconstruct=not use_blocks)
             after_forward = timestamp()
             timing["forward"] += after_forward - start
 
+            weights = self.get_dynamic_weights(epoch, epochs_t)
+            swav_coefficient = self._swav_multiplier(epoch) * weights["kl"]
             self.loss_KL = self.features.new_zeros(())
-            if self.swav_loss is not None and self.swav_weight:
+            if swav_coefficient:
+                if self.swav_loss is None:
+                    self.swav_loss = SwAVLoss(
+                        n_clusters=self.n_clusters, random_seed=self.random_seed,
+                        epsilon=self.swav_temperature, update_interval=self.swav_update_interval,
+                    )
                 self.loss_KL = self.swav_loss(
                     results["emb_latent_coord"], results["emb_latent_feat"],
                     results["emb_latent_att"], epoch=epoch,
@@ -201,23 +257,29 @@ class SAGE():
                     self.graph_loss = self.graph_loss + self.negative_edge_weight * F.softplus(
                         (z[src] * z[dst]).sum(dim=1)
                     ).mean()
-            self.loss_recon_coord = F.mse_loss(self.features, results['emb_recon_coord'])
-            self.loss_recon_feat = F.mse_loss(self.features, results['emb_recon_feat'])
-            self.loss_recon_att = F.mse_loss(self.features, results['emb_recon_att'])
+            before_reconstruction = timestamp()
+            if use_blocks:
+                reconstruction_losses = self.model.reconstruction_losses(
+                    results, self._normalized_graphs, self.features, block_size
+                )
+            else:
+                reconstruction_losses = tuple(
+                    F.mse_loss(self.features, results[f"emb_recon_{view}"])
+                    for view in ("coord", "feat", "att")
+                )
+            self.loss_recon_coord, self.loss_recon_feat, self.loss_recon_att = reconstruction_losses
 
-            # Get dynamic weights
-            weights = self.get_dynamic_weights(epoch, epochs_t)
-
-            # Loss calculation (with moving average normalization)
+            after_reconstruction = timestamp()
+            timing["reconstruction"] += after_reconstruction - before_reconstruction
             loss = (
                 weights['recon'] * ((self.loss_recon_coord + self.loss_recon_feat + self.loss_recon_att) / 3) +
                 weights['graph'] * self.graph_loss +
-                self.swav_weight * weights['kl'] * self.loss_KL +
+                swav_coefficient * self.loss_KL +
                 weights['att'] * self.loss_att
             )
 
             before_backward = timestamp()
-            timing["loss"] += before_backward - after_forward
+            timing["loss"] += before_reconstruction - after_forward + before_backward - after_reconstruction
             self.optimizer.zero_grad(set_to_none=True)
             loss.backward()
             if self.max_grad_norm is not None:
@@ -228,16 +290,21 @@ class SAGE():
             timing["backward_step"] += timestamp() - before_backward
             if (epoch + 1) % self.log_every == 0 or epoch + 1 == epochs_t:
                 epoch_bar.set_postfix(loss=f"{loss.item():.4f}")
+            if epoch + 1 in checkpoints and epoch + 1 != epochs_t:
+                self.model.eval()
+                with torch.no_grad():
+                    z = self._forward(reconstruct=False)["emb_latent_att"]
+                    self.embedding_checkpoints[epoch + 1] = z.cpu().numpy()
+                self.model.train()
 
         print(">>> Optimization finished for ST data!")
 
         with torch.no_grad():
             self.model.eval()
 
-            outputs = self.model(
-                self.features, self.adj_edge_index, self.adj_feat_edge_index, self.adj_combine_index,
-                normalized_graphs=self._normalized_graphs, reconstruct=self.store_reconstruction,
-            )
+            outputs = self._forward(reconstruct=self.store_reconstruction)
+            if epochs_t in checkpoints:
+                self.embedding_checkpoints[epochs_t] = outputs["emb_latent_att"].cpu().numpy()
             for key, value in outputs.items():
                 setattr(self, key, value)
                 output_key = key.replace("emb_recon_", "emb_rec_")

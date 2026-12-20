@@ -1,7 +1,8 @@
 """Observation-pair graph storage and exact nearest-neighbor helpers."""
 
 import numpy as np
-from sklearn.metrics.pairwise import cosine_similarity
+from sklearn.preprocessing import normalize
+from sklearn.utils.extmath import safe_sparse_dot
 from sklearn.neighbors import NearestNeighbors
 
 
@@ -41,19 +42,54 @@ def stable_topk(scores, k):
     return indices[np.lexsort((indices, -scores[indices]))]
 
 
-def cosine_topk(embedding, count, block_size=256):
-    """Exact cosine search using a bounded query block and stable tie order."""
-    if count < 1 or block_size < 1:
-        raise ValueError("count and block_size must be positive.")
+def cosine_topk(embedding, count, block_size=256, *, reference_block_size=4096):
+    """Exact cosine search with a bounded query and reference score block."""
+    if min(count, block_size, reference_block_size) < 1:
+        raise ValueError("Neighbor count and block sizes must be positive.")
     n = embedding.shape[0]
     k = min(count, max(n - 1, 0))
     result = np.empty((n, k), dtype=np.intp)
     if not k:
         return result
+    normalized = normalize(embedding, norm="l2", copy=True)
     for start in range(0, n, block_size):
         stop = min(start + block_size, n)
-        scores = cosine_similarity(embedding[start:stop], embedding)
-        scores[np.arange(stop - start), np.arange(start, stop)] = -np.inf
-        for offset, row in enumerate(scores):
-            result[start + offset] = stable_topk(row, k)
+        queries = normalized[start:stop]
+        best_ids = np.empty((stop - start, 0), dtype=np.intp)
+        best_scores = np.empty((stop - start, 0), dtype=normalized.dtype)
+        for left in range(0, n, reference_block_size):
+            right = min(left + reference_block_size, n)
+            scores = safe_sparse_dot(queries, normalized[left:right].T, dense_output=True)
+            overlapping = np.arange(max(start, left), min(stop, right))
+            scores[overlapping - start, overlapping - left] = -np.inf
+            if left == 0 and right == n:
+                best_ids = np.stack([stable_topk(row, k) for row in scores])
+                break
+            width = min(k, best_ids.shape[1] + right - left)
+            ids = np.empty((stop - start, width), dtype=np.intp)
+            values = np.empty((stop - start, width), dtype=scores.dtype)
+            for offset, row in enumerate(scores):
+                top = stable_topk(row, min(k, len(row)))
+                candidates = np.concatenate((best_ids[offset], top + left))
+                similarities = np.concatenate((best_scores[offset], row[top]))
+                order = np.lexsort((candidates, -similarities))[:width]
+                ids[offset], values[offset] = candidates[order], similarities[order]
+            best_ids, best_scores = ids, values
+        result[start:stop] = best_ids
     return result
+
+
+def dense_weighted_edges(probabilities, block_size):
+    """Copy nonzero edges in row-major order with bounded index temporaries."""
+    edges = np.empty((np.count_nonzero(probabilities), 2), dtype=np.intp)
+    weights = np.empty(len(edges), dtype=probabilities.dtype)
+    offset = 0
+    for start in range(0, len(probabilities), block_size):
+        block = probabilities[start:start + block_size]
+        rows, columns = np.nonzero(block)
+        end = offset + len(rows)
+        edges[offset:end, 0] = rows + start
+        edges[offset:end, 1] = columns
+        weights[offset:end] = block[rows, columns]
+        offset = end
+    return edges, weights

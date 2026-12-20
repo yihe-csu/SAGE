@@ -54,6 +54,41 @@ Configure `R_HOME` before launching Python if rpy2 cannot locate R. Louvain requ
   `Result` directory. Set `SAGE_EPOCHS` for quick tutorial runs. Run regression tests with
   `python -m unittest discover -s tests`.
 
+### Repeated runs and memory options
+
+- A consensus run replaces `adata.obsm["clusters_results"]`. Use
+  `consensus_clustering(..., run_key="baseline")` to keep a named copy of the
+  labels and their configuration alongside the latest results.
+- For final domain clustering, `clustering(..., method="mclust", mclust_seeds=(42, 7, 13))`
+  fits the same mixture with several initializations and chooses the fit with the
+  highest log likelihood. The default uses seed 42 once. The selected seed and
+  the candidate log likelihoods are stored in `adata.uns["sage_mclust_selection"]`.
+- Topic selection reuses gene Moran’s I scores only when the observations,
+  genes, expression, coordinates, and spatial graph match the cached calculation.
+- Exact cosine Top-k search normalizes the input once and bounds memory in both
+  score-matrix dimensions. Candidate consensus is still an explicit topology choice.
+- Use `SAGE(..., reconstruction_block_size=512, store_reconstruction=False)`
+  to compute training reconstruction loss by gene blocks and return embeddings.
+  Backpropagation recomputes each block, trading some compute for lower activation
+  memory. The standard dense training loss remains the default.
+- `swav_warmup_epochs`, `swav_ramp_epochs`, `swav_update_interval`, and
+  `swav_temperature` control the opt-in SwAV schedule. Use
+  `activation="relu", activation_scope="encoder"` to test encoder-only
+  activation. `"both"` retains the original opt-in ReLU placement.
+- `model.train(checkpoint_epochs=(10, 30, 50))` exposes embeddings in
+  `model.embedding_checkpoints`, indexed by the epoch within that call. Each
+  checkpoint uses the trained weights after the update. Checkpoints store
+  embeddings for evaluation.
+
+For a short comparison of model settings on an existing DLPFC Matrix Market
+dataset, run the server smoke script from the repository root after installing
+SAGE, or add the root to `PYTHONPATH` when testing a source checkout.
+
+```sh
+python tests/server_smoke.py INPUT_DIR --epochs 30 --checkpoints 10 30 --variants default swav_delayed relu_encoder
+```
+The summary reports ARI, NMI and timings for the same preprocessed sample.
+
 ## Tutorials
 
 [How to use SAGE](https://github.com/yihe-csu/SAGE/wiki/How-to-use-SAGE): Before using SAGE, activate the `SAGE_ENV` environment and set required environment variables.

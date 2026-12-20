@@ -2,8 +2,9 @@ import ast
 import inspect
 from io import BytesIO
 from pathlib import Path
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from anndata import AnnData
 import numpy as np
@@ -112,11 +113,55 @@ class RuntimeTests(unittest.TestCase):
 
     def test_consensus(self):
         a = example()
-        SAGE.consensus_clustering(a, method="kmeans", resolution_range=(2, 5), refinement=False)
+        SAGE.consensus_clustering(a, method="kmeans", resolution_range=(2, 5),
+                                  refinement=False, block_size=5)
         labels = a.obsm["clusters_results"].iloc[:, :3].to_numpy()
         expected = (labels[:, None, :] == labels[None, :, :]).mean(axis=2)
         np.fill_diagonal(expected, 0)
         np.testing.assert_array_equal(a.obsp["consensus_freq"], expected)
+        rows, cols = expected.nonzero()
+        graph = SAGE.preprocess.ig.Graph(n=a.n_obs, edges=np.column_stack((rows, cols)), directed=True)
+        graph.es["weight"] = expected[rows, cols]
+        leiden = SAGE.preprocess.leidenalg
+        baseline = leiden.find_partition(graph, leiden.SurpriseVertexPartition, weights="weight", seed=42)
+        np.testing.assert_array_equal(a.obs["pre_domain"].to_numpy(), baseline.membership)
+
+    def test_mclust_multistart_skips_failed_fit_and_keeps_first_likelihood_tie(self):
+        a = example()
+        calls = []
+        r = MagicMock()
+        r.__getitem__.return_value = calls.append
+        labels = np.tile([1, 2], a.n_obs // 2)
+
+        def fit(data, clusters, model_name):
+            seed = calls[-1]
+            if seed == 99:
+                raise RuntimeError("Mclust did not converge")
+            likelihood = -10. if seed in (7, 13) else -20.
+            classification = labels if seed == 7 else labels[::-1]
+            return SimpleNamespace(rx2={"loglik": [likelihood], "classification": classification}.__getitem__)
+
+        r.return_value = fit
+        numpy2ri = SimpleNamespace(converter=SimpleNamespace(py2rpy=np.asarray))
+        robjects = SimpleNamespace(r=r, numpy2ri=numpy2ri)
+        modules = {"rpy2": SimpleNamespace(robjects=robjects), "rpy2.robjects": robjects,
+                   "rpy2.rinterface_lib.embedded": SimpleNamespace(RRuntimeError=RuntimeError)}
+        with patch.dict("sys.modules", modules):
+            with patch("SAGE.utils.refine_label", return_value=list(map(str, labels))) as refine:
+                SAGE.clustering(a, a.obsm["X_pca"], n_clusters=2, refinement=True,
+                                 mclust_seeds=(42, 99, 7, 13, 7))
+                refine.assert_called_once()
+            self.assertEqual(calls, [42, 99, 7, 13])
+            np.testing.assert_array_equal(a.obs["domain_raw"].to_numpy(), labels)
+            selection = a.uns["sage_mclust_selection"]
+            self.assertEqual(selection["selected_seed"], 7)
+            np.testing.assert_array_equal(selection["log_likelihoods"], [-20., np.nan, -10., -10.])
+            with self.assertRaisesRegex(RuntimeError, "No successful Mclust initialization"):
+                SAGE.clustering(a, a.obsm["X_pca"], n_clusters=2, mclust_seeds=(99,))
+            self.assertEqual(a.uns["sage_mclust_selection"]["selected_seed"], 7)
+            SAGE.clustering(a, a.obsm["X_pca"], n_clusters=2)
+            self.assertEqual(calls[-1], 42)
+            self.assertNotIn("sage_mclust_selection", a.uns)
 
     def test_checkpoint_on_fresh_instance(self):
         a = example()

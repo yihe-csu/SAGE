@@ -45,7 +45,7 @@ def load_slice(folder, n_spots):
     return a
 
 
-def run(folder, n_spots, epochs, output):
+def run(folder, n_spots, epochs, checkpoint_epochs=(), selected_variants=None):
     start = perf_counter()
     a = load_slice(folder, n_spots)
     SAGE.consensus_clustering(
@@ -62,11 +62,21 @@ def run(folder, n_spots, epochs, output):
         "uncached_gcn": ({}, {}),
         "swav": ({"swav_weight": 0.02}, {}),
         "relu": ({"activation": "relu"}, {}),
+        "swav_delayed": ({
+            "swav_weight": 0.02, "swav_warmup_epochs": epochs // 5,
+            "swav_ramp_epochs": max(1, epochs // 10), "swav_update_interval": 20,
+        }, {}),
+        "relu_encoder": ({"activation": "relu", "activation_scope": "encoder"}, {}),
         "negative_edges": ({"negative_edge_weight": 0.2}, {}),
         "global_attention": ({"attention_balance": "global"}, {}),
         "topic_fag": ({}, {"feature_rep": "topic"}),
         "independent_fag": ({}, {"feature_base": "independent"}),
     }
+    if selected_variants:
+        unknown = set(selected_variants) - set(variants)
+        if unknown:
+            raise ValueError(f"Unknown variants: {sorted(unknown)}")
+        variants = {name: variants[name] for name in selected_variants}
     results = {}
     for name, (model_options, graph_options) in variants.items():
         data = a.copy()
@@ -78,7 +88,7 @@ def run(folder, n_spots, epochs, output):
         if name == "uncached_gcn":
             trainer._normalized_graphs = None
         t = perf_counter()
-        out = trainer.train()
+        out = trainer.train(checkpoint_epochs=checkpoint_epochs)
         train_seconds = perf_counter() - t
         emb = out.obsm["emb_latent_att"]
         assert np.isfinite(emb).all()
@@ -92,6 +102,17 @@ def run(folder, n_spots, epochs, output):
         if name == "default":
             SAGE.clustering(out, emb, method="mclust", n_clusters=out.obs.truth.nunique())
             assert out.obs.domain.nunique() == out.obs.truth.nunique()
+        by_epoch = {}
+        for epoch, embedding in trainer.embedding_checkpoints.items():
+            SAGE.clustering(
+                out, embedding, method="kmeans", n_clusters=out.obs.truth.nunique(), refinement=True, radius=8,
+            )
+            by_epoch[epoch] = {
+                "ari": adjusted_rand_score(out.obs.truth, out.obs.domain),
+                "nmi": normalized_mutual_info_score(out.obs.truth, out.obs.domain),
+            }
+        if by_epoch:
+            stats["checkpoints"] = by_epoch
         results[name] = stats
         print(name, stats, flush=True)
     return {
@@ -108,6 +129,8 @@ if __name__ == "__main__":
     parser.add_argument("--spots", default=800, type=int)
     parser.add_argument("--epochs", default=4, type=int)
     parser.add_argument("--output", default=Path("server_smoke.json"), type=Path)
+    parser.add_argument("--checkpoints", nargs="*", type=int, default=())
+    parser.add_argument("--variants", nargs="+")
     args = parser.parse_args()
-    result = run(args.dataset, args.spots, args.epochs, args.output)
+    result = run(args.dataset, args.spots, args.epochs, args.checkpoints, args.variants)
     args.output.write_text(json.dumps(result, indent=2), encoding="utf-8")

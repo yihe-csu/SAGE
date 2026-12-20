@@ -1,5 +1,6 @@
 from . import _seeds
 from ._graphs import spatial_neighbors
+from numbers import Integral
 import numpy as np
 import pandas as pd
 import scipy.sparse as sp
@@ -16,37 +17,75 @@ import time
 import os
 import re
 
-def mclust_R(adata, data, num_cluster, modelNames='EEE', random_seed=_seeds.DEFAULT_SEED):
-    """
-    Clustering using the mclust algorithm.
-    The parameters are the same as those in the R package mclust.
-    """
+def mclust_R(adata, data, num_cluster, modelNames='EEE', random_seed=_seeds.DEFAULT_SEED, *, seeds=None):
+    """Cluster with R Mclust and optionally select the best initialization by likelihood."""
+    if seeds is not None:
+        try:
+            seeds = tuple(seeds)
+        except TypeError as error:
+            raise ValueError("seeds must be a nonempty iterable of R integer seeds.") from error
+        limit = np.iinfo(np.int32)
+        if not seeds or any(isinstance(seed, (bool, np.bool_)) or not isinstance(seed, Integral)
+                            or not limit.min < seed <= limit.max for seed in seeds):
+            raise ValueError("seeds must be a nonempty iterable of R integer seeds.")
+        seeds = tuple(dict.fromkeys(int(seed) for seed in seeds))
     try:
         from rpy2 import robjects
         from rpy2.robjects import numpy2ri
+        from rpy2.rinterface_lib.embedded import RRuntimeError
     except (ImportError, OSError, ValueError) as error:
         raise RuntimeError("Mclust requires R, the R mclust package, and SAGE's mclust extra.") from error
     robjects.r.library("mclust")
     r_random_seed = robjects.r['set.seed']
-    r_random_seed(random_seed)
-    # Bind the R matrix to a symbol before Mclust inspects its input expression.
+    # Bind the matrix to a symbol for Mclust's input expression inspection.
     rmclust = robjects.r(
         "function(data, G, modelNames) mclust::Mclust(data, G = G, modelNames = modelNames)"
     )
-    
     r_data = numpy2ri.converter.py2rpy(np.asarray(data))
-    res = rmclust(r_data, num_cluster, modelNames)
-    mclust_res = np.array(res.rx2("classification"))
 
-    adata.obs['mclust'] = mclust_res
-    adata.obs['mclust'] = adata.obs['mclust'].astype('int')
-    adata.obs['mclust'] = adata.obs['mclust'].astype('category')
+    def fit(seed):
+        r_random_seed(seed)
+        return rmclust(r_data, num_cluster, modelNames)
+
+    if seeds is None:
+        labels = np.asarray(fit(random_seed).rx2("classification"), dtype=int)
+        metadata = None
+    else:
+        likelihoods = np.full(len(seeds), np.nan)
+        best_likelihood = -np.inf
+        failures = []
+        for i, seed in enumerate(seeds):
+            try:
+                candidate = fit(seed)
+                likelihood = float(candidate.rx2("loglik")[0])
+                assignment = np.asarray(candidate.rx2("classification"), dtype=int)
+                if not np.isfinite(likelihood) or assignment.shape != (adata.n_obs,):
+                    raise ValueError("Invalid Mclust likelihood or classification.")
+            except (RRuntimeError, AttributeError, IndexError, TypeError, ValueError) as error:
+                failures.append(f"{seed}: {error}")
+                continue
+            likelihoods[i] = likelihood
+            if likelihood > best_likelihood:
+                labels, selected_seed, best_likelihood = assignment, seed, likelihood
+        if not np.isfinite(best_likelihood):
+            raise RuntimeError("No successful Mclust initialization. " + "; ".join(failures))
+        metadata = {"seeds": np.asarray(seeds), "log_likelihoods": likelihoods,
+                    "selected_seed": selected_seed}
+
+    adata.obs['mclust'] = pd.Categorical(labels)
+    if metadata is None:
+        adata.uns.pop("sage_mclust_selection", None)
+    else:
+        adata.uns["sage_mclust_selection"] = metadata
     return adata
 
-def clustering(adata, data, method='mclust', n_clusters=7, radius=50, res=1, refinement=False):
 
+def clustering(adata, data, method='mclust', n_clusters=7, radius=50, res=1, refinement=False, *, mclust_seeds=None):
+    """Cluster an embedding, with optional likelihood-based Mclust initialization."""
+    if mclust_seeds is not None and method != "mclust":
+        raise ValueError("mclust_seeds requires method='mclust'.")
     if method == 'mclust':
-        adata = mclust_R(adata, data=data, num_cluster=n_clusters, random_seed=_seeds.DEFAULT_SEED)
+        adata = mclust_R(adata, data=data, num_cluster=n_clusters, seeds=mclust_seeds)
         adata.obs['domain'] = adata.obs['mclust']
         print(f">>> Clustering completed using mclust with {n_clusters} clusters.")
         print(f">>> adata.obsm['domain'] & ['mclust'] generate!")

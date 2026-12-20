@@ -1,5 +1,6 @@
 from . import _seeds
-from ._graphs import cosine_topk, pairwise, spatial_neighbors, stable_topk
+from ._moran import gene_moran_key
+from ._graphs import cosine_topk, dense_weighted_edges, pairwise, spatial_neighbors, stable_topk
 import os
 import torch
 import random
@@ -172,22 +173,16 @@ def topics_selection(adata, n_topics=10, *, moran_threshold=0.2, rf_drop_fractio
         adata, use_rep="spatial", n_neighbors=min(7, adata.n_obs),
         key_added="sage_spatial_neighbors", random_state=_seeds.DEFAULT_SEED,
     )
-    if 'genes_mri' not in adata.var.keys():
-        print(">>> Start the genes_mri calculation ...")
-        # Start timing
-        start_time = time.time()
-
+    connectivities = adata.obsp["sage_spatial_neighbors_connectivities"]
+    cache_key = gene_moran_key(adata, connectivities)
+    if "genes_mri" not in adata.var or adata.uns.get("sage_genes_moran_key") != cache_key:
+        start_time = time.perf_counter()
         gene_vectors = adata.X.T
         if sp.issparse(gene_vectors):
             gene_vectors = gene_vectors.tocsr()
-        genes_MRI = sc.metrics.morans_i(adata.obsp['sage_spatial_neighbors_connectivities'], gene_vectors)
-        adata.var["genes_mri"] = genes_MRI
-
-        # End timing
-        end_time = time.time()
-        # Print calculation time
-        print(f">>> Finish genes_mri calculation! Time taken: {end_time - start_time:.2f} seconds")
-        print(f">>> adata.var['genes_mri'] generated!")
+        adata.var["genes_mri"] = sc.metrics.morans_i(connectivities, gene_vectors)
+        adata.uns["sage_genes_moran_key"] = cache_key
+        print(f">>> Gene Moran's I calculated in {time.perf_counter() - start_time:.2f} seconds.")
 
     print(">>> Step1: Starting NMF calculation...")
     adata = utils.perform_nmf(adata, n_topics=n_topics, random_state=_seeds.DEFAULT_SEED, max_iter=500)
@@ -307,7 +302,11 @@ def consensus_clustering(
     consensus_mode='full',
     consensus_k=15,
     block_size=256,
+    run_key=None,
 ):
+    """Store the current consensus run and optionally retain a named snapshot."""
+    if run_key is not None and (not isinstance(run_key, str) or not run_key or "/" in run_key):
+        raise ValueError("run_key must be a nonempty string without '/' or None.")
     seed = _seeds.DEFAULT_SEED if random_seed is None else random_seed
     consensus_seed = _seeds.CONSENSUS_SEED if random_seed is None else random_seed
     cluster_labels = []       # Store labels for DataFrame
@@ -348,11 +347,14 @@ def consensus_clustering(
 
     print(f">>> {method} clustering finished. Time elapsed: {time.time() - start_time:.2f} seconds")
 
-    # Store clustering results in a DataFrame
+    columns = [f"{method}_{p:.2f}" for p in param_list]
+    if len(set(columns)) != len(columns):
+        # Preserve the full parameters in run metadata even when formatted labels collide.
+        columns = [f"{label}_step_{i}" for i, label in enumerate(columns)]
     clusters_df = pd.DataFrame(
         np.array(cluster_labels).T, 
         index=adata.obs.index,
-        columns=[f"{method}_{p:.2f}" for p in param_list]
+        columns=columns
     )
     
     if block_size < 1 or consensus_mode not in {"full", "candidate"} or consensus_k < 1:
@@ -369,10 +371,9 @@ def consensus_clustering(
             counts = np.zeros((stop - start, n), dtype=count_dtype)
             for run_labels in labels:
                 counts += run_labels[start:stop, None] == run_labels[None, :]
-            pairwise_probabilities[start:stop] = counts / n_runs
+            np.divide(counts, n_runs, out=pairwise_probabilities[start:stop])
         np.fill_diagonal(pairwise_probabilities, 0)
-        rows, cols = np.nonzero(pairwise_probabilities)
-        weights = pairwise_probabilities[rows, cols]
+        edges, weights = dense_weighted_edges(pairwise_probabilities, block_size)
     else:
         spatial = spatial_neighbors(adata.obsm["spatial"], consensus_k)
         transcriptomic = cosine_topk(adata.obsm[use_rep], consensus_k, block_size)
@@ -388,12 +389,14 @@ def consensus_clustering(
         retain = weights > 0
         rows, cols, weights = rows[retain], cols[retain], weights[retain]
         pairwise_probabilities = sp.csr_matrix((weights, (rows, cols)), shape=(n, n))
+        edges = np.column_stack((rows, cols))
+        del rows, cols
 
     print(">>> Performing final Leiden clustering on consensus graph...")
-    graph = ig.Graph(n=n, edges=np.column_stack((rows, cols)), directed=True)
-    graph.es["weight"] = weights
+    graph = ig.Graph(n=n, edges=edges, directed=True)
+    del edges
     partition = leidenalg.find_partition(
-        graph, leidenalg.SurpriseVertexPartition, weights="weight", seed=seed
+        graph, leidenalg.SurpriseVertexPartition, weights=weights, seed=seed
     )
     print(">>> Consensus clustering completed.")
 
@@ -404,11 +407,7 @@ def consensus_clustering(
         adata.obs['pre_domain'] = new_type
     clusters_df[f'{method}_con'] = con_domain
 
-    # Merge with existing clustering results if present
-    if "clusters_results" in adata.obsm:
-        adata.obsm["clusters_results"] = pd.concat([adata.obsm["clusters_results"], clusters_df], axis=1)
-    else:
-        adata.obsm["clusters_results"] = clusters_df
+    adata.obsm["clusters_results"] = clusters_df
 
     adata.obs["pre_domain"] = adata.obs["pre_domain"].astype("category")
     adata.obsp["consensus_freq"] = pairwise_probabilities
@@ -417,6 +416,10 @@ def consensus_clustering(
         "seed": seed, "run_seed": consensus_seed, "refinement": refinement,
         "consensus_mode": consensus_mode, "consensus_k": consensus_k, "block_size": block_size,
     }
+
+    if run_key is not None:
+        adata.obsm[f"clusters_results_{run_key}"] = clusters_df.copy()
+        adata.uns.setdefault("sage_consensus_runs", {})[run_key] = adata.uns["sage_consensus_config"].copy()
 
     print(">>> adata.obs['pre_domain'] generated!")
     print(">>> adata.obsp['consensus_freq'] generated!")
