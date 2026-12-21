@@ -58,6 +58,12 @@ Open `Result/DLPFC_151673/result_data/151673_Manual_Domain.png` to see the infer
 
 See [advanced usage](./docs/advanced-usage.md) for optional settings and developer checks.
 
+## Version updates
+
+**[v1.2.0](https://github.com/yihe-csu/SAGE/releases/tag/v1.2.0)** reduces memory use during consensus graph construction and streamlines model training and inference. It also refines spatial gene selection and graph pruning, adds optional multi-start Mclust clustering, and updates the tutorials.
+
+See the [changelog](./CHANGELOG.md) for the version history.
+
 ## Reference and Citation
 He Y, Xu Y, Ding L, et al. SAGE: Spatially Aware Gene Selection and Dual‐View Embedding Fusion for Domain Identification in Spatial Transcriptomics[J]. **_Advanced Science_**, 2026: e20333.
 
