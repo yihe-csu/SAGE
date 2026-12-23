@@ -118,53 +118,27 @@ def visualize_filtered_topics_by_mri(adata, n_top_topics=None, spot_size=150, ou
     if n_top_topics is not None:
         filtered_topic_mri_sorted = filtered_topic_mri_sorted[:n_top_topics]
     for topic in filtered_topic_mri_sorted:
-        if 'spatial' in adata.uns:
-            # Visualize topic
-            sc.pl.spatial(
-                adata_plot,
-                color=[f"Topic_{int(topic[0])}"],
-                title=[f"Topic {int(topic[0])}, MRI: {topic[1]:.2f}"],
-                frameon=None,
-                spot_size=spot_size,
-                cmap="inferno",
-                show=True
+        spatial_kwargs = {"img_key": None} if "spatial" in adata.uns else {}
+        sc.pl.spatial(
+            adata_plot,
+            color=[f"Topic_{int(topic[0])}"],
+            title=[f"Topic {int(topic[0])}, MRI: {topic[1]:.2f}"],
+            frameon=None,
+            spot_size=spot_size,
+            cmap="inferno",
+            show=False,
+            **spatial_kwargs,
+        )
+        if out_dir:
+            output_result_dir = os.path.join(out_dir, "select_topics_by_mri")
+            os.makedirs(output_result_dir, exist_ok=True)
+            plt.savefig(
+                os.path.join(output_result_dir, f"Topic_{int(topic[0])}_MRI_{topic[1]:.2f}.png"),
+                dpi=600, bbox_inches="tight",
             )
-            if out_dir:
-                # Ensure output directory exists
-                os.makedirs(out_dir, exist_ok=True)
-                output_result_dir = out_dir + "\\select_topics_by_mri"
-                if not os.path.exists(output_result_dir):
-                    os.makedirs(output_result_dir)
-        
-                plt.savefig(
-                    f"{output_result_dir}/Topic_{int(topic[0])}_MRI_ {topic[1]}.png",
-                    dpi=600, bbox_inches='tight'
-                )
-                plt.close()  # Close current figure to avoid overlap
-
+            plt.close()
         else:
-            # Visualize topic
-            sc.pl.spatial(
-                adata_plot,
-                color=[f"Topic_{int(topic[0])}"],
-                title=[f"Topic {int(topic[0])}, MRI: {topic[1]:.2f}"],
-                frameon=None,   
-                spot_size=spot_size,
-                cmap="inferno",
-                show=True
-            )
-            if out_dir:
-                # Ensure output directory exists
-                os.makedirs(out_dir, exist_ok=True)
-                output_result_dir = out_dir + "\\select_topics_by_mri"
-                if not os.path.exists(output_result_dir):
-                    os.makedirs(output_result_dir)
-        
-                plt.savefig(
-                    f"{output_result_dir}/Topic_{int(topic[0])}_MRI_ {topic[1]:.2f}.png",
-                    dpi=600, bbox_inches='tight'
-                )
-                plt.close()  # Close current figure to avoid overlap
+            plt.show()
 
 
 def visualize_topics_imp(adata, figsize=(10, 6)):
@@ -360,45 +334,33 @@ def visualize_top_genes_with_zscore(
             raise ValueError(f"Cannot convert {topic_idx} to int!")
 
         # 2.2 Ensure top n genes
-        genes_to_plot = genes[:n]
-
-        # 2.3 Assign topic info to `adata.obs`
-        adata.obs[f"Topic_{topic_idx}"] = W[:, topic_idx]
+        genes_to_plot = [gene for gene in genes[:n] if gene in adata.var_names]
+        adata_plot = _plot_inputs(adata, genes_to_plot)
+        adata_plot.obs[f"Topic_{topic_idx}"] = W[:, topic_idx]
 
         # 2.4 Visualize topic
         topic_title = [f"Topic {topic_idx}"] if show_title else ""
-        if 'spatial' in adata.uns:
-            sc.pl.spatial(
-                adata, 
-                color=[f"Topic_{topic_idx}"], 
-                title=topic_title, 
-                img_key=None,
-                spot_size=spot_size, 
-                cmap="inferno",
-                frameon=frameon, 
-                legend_loc=legend_loc, 
-                colorbar_loc=colorbar_loc,
-                show=False
-            )
-        else:
-            sc.pl.spatial(
-                adata, 
-                color=[f"Topic_{topic_idx}"], 
-                title=topic_title, 
-                cmap="inferno", 
-                spot_size=spot_size,
-                frameon=frameon, 
-                legend_loc=legend_loc, 
-                colorbar_loc=colorbar_loc, 
-                show=False
-            )
+        spatial_kwargs = {"img_key": None} if "spatial" in adata.uns else {}
+        sc.pl.spatial(
+            adata_plot,
+            color=[f"Topic_{topic_idx}"],
+            title=topic_title,
+            spot_size=spot_size,
+            cmap="inferno",
+            frameon=frameon,
+            legend_loc=legend_loc,
+            colorbar_loc=colorbar_loc,
+            show=False,
+            **spatial_kwargs,
+        )
 
+        output_result_dir = None
         if out_dir:
             output_result_dir = os.path.join(out_dir, "Z_socre_sorted", f"Topic_{topic_idx}_genes")
             os.makedirs(output_result_dir, exist_ok=True)
             plt.savefig(
                 os.path.join(output_result_dir, f"Topic_{topic_idx}.png"),
-                dpi=600, bbox_inches='tight', pad_inches=0
+                dpi=600, bbox_inches="tight", pad_inches=0,
             )
             plt.close()
 
@@ -406,55 +368,37 @@ def visualize_top_genes_with_zscore(
         if "H_zscore" not in adata.varm or adata.varm["H_zscore"] is None:
             raise ValueError("adata.varm['H_zscore'] does not exist or is None!")
 
-        for top_n, gene in enumerate(genes_to_plot, start=1):
+        for top_n, gene in enumerate(genes[:n], start=1):
             if gene not in adata.var_names:
                 print(f"Warning: gene {gene} not in adata.var_names, skipping!")
                 continue
 
-            # Get z_score for gene
             gene_idx = np.where(adata.var_names == gene)[0][0]
             gene_zscore = adata.varm["H_zscore"][gene_idx, idx]
-
             if np.isnan(gene_zscore):
-                gene_zscore = 0.0  # Handle NaN
+                gene_zscore = 0.0
 
-            # Generate file path (replace illegal characters)
-            gene_safe = re.sub(r'[<>:"/\\|?*]', "_", gene)
-            file_path = os.path.join(
-                output_result_dir,
-                f"Topic_{topic_idx}_No_{top_n}_Gene_{gene_safe}_z_score_{gene_zscore:.2f}.png"
+            gene_title = [f"{gene} \n (z_score: {gene_zscore:.2f})"] if show_title else ""
+            sc.pl.spatial(
+                adata_plot,
+                color=[gene],
+                spot_size=spot_size,
+                cmap="inferno",
+                title=gene_title,
+                frameon=frameon,
+                legend_loc=legend_loc,
+                colorbar_loc=colorbar_loc,
+                show=False,
+                **spatial_kwargs,
             )
 
-            # Visualization
-            gene_title = [f"{gene} \n (z_score: {gene_zscore:.2f})"] if show_title else ""
-            if 'spatial' in adata.uns:
-                sc.pl.spatial(
-                    adata, 
-                    color=[gene], 
-                    img_key=None,
-                    spot_size=spot_size, 
-                    cmap="inferno", 
-                    title=gene_title, 
-                    frameon=frameon, 
-                    legend_loc=legend_loc, 
-                    colorbar_loc=colorbar_loc, 
-                    show=False
+            if output_result_dir:
+                gene_safe = re.sub(r'[<>:"/\\|?*]', "_", gene)
+                file_path = os.path.join(
+                    output_result_dir,
+                    f"Topic_{topic_idx}_No_{top_n}_Gene_{gene_safe}_z_score_{gene_zscore:.2f}.png",
                 )
-            else:
-                sc.pl.spatial(
-                    adata, 
-                    color=[gene], 
-                    cmap="inferno", 
-                    spot_size=spot_size, 
-                    title=gene_title, 
-                    frameon=frameon, 
-                    legend_loc=legend_loc, 
-                    colorbar_loc=colorbar_loc, 
-                    show=False
-                )
-
-            if out_dir:
-                plt.savefig(file_path, dpi=600, bbox_inches='tight', pad_inches=0)
+                plt.savefig(file_path, dpi=600, bbox_inches="tight", pad_inches=0)
                 plt.close()
 
 
@@ -499,45 +443,33 @@ def visualize_top_genes_with_corr(
             raise ValueError(f"Cannot convert {topic_idx} to int!")
 
         # 2.2 Ensure top n genes
-        genes_to_plot = genes[:n]
+        genes_to_plot = [gene for gene in genes[:n] if gene in adata.var_names]
+        adata_plot = _plot_inputs(adata, genes_to_plot)
+        adata_plot.obs[f"Topic_{topic_idx}"] = W[:, topic_idx]
 
-        # 2.3 Assign topic info to `adata.obs`
-        adata.obs[f"Topic_{topic_idx}"] = W[:, topic_idx]
-        
         # 2.4 Visualize topic
         topic_title = [f"Topic {topic_idx}"] if show_title else ""
-        if 'spatial' in adata.uns:
-            sc.pl.spatial(
-                adata, 
-                color=[f"Topic_{topic_idx}"], 
-                title=topic_title, 
-                img_key=None,
-                spot_size=spot_size, 
-                cmap="inferno", 
-                frameon=frameon, 
-                legend_loc=legend_loc, 
-                colorbar_loc=colorbar_loc, 
-                show=False
-            )
-        else:
-            sc.pl.spatial(
-                adata, 
-                color=[f"Topic_{topic_idx}"], 
-                title=topic_title, 
-                cmap="inferno", 
-                spot_size=spot_size, 
-                frameon=frameon, 
-                legend_loc=legend_loc, 
-                colorbar_loc=colorbar_loc, 
-                show=False
-            )
+        spatial_kwargs = {"img_key": None} if "spatial" in adata.uns else {}
+        sc.pl.spatial(
+            adata_plot,
+            color=[f"Topic_{topic_idx}"],
+            title=topic_title,
+            spot_size=spot_size,
+            cmap="inferno",
+            frameon=frameon,
+            legend_loc=legend_loc,
+            colorbar_loc=colorbar_loc,
+            show=False,
+            **spatial_kwargs,
+        )
 
+        output_result_dir = None
         if out_dir:
             output_result_dir = os.path.join(out_dir, "Corr_sorted", f"Topic_{topic_idx}_genes")
             os.makedirs(output_result_dir, exist_ok=True)
             plt.savefig(
                 os.path.join(output_result_dir, f"Topic_{topic_idx}.png"),
-                dpi=600, bbox_inches='tight', pad_inches=0
+                dpi=600, bbox_inches="tight", pad_inches=0,
             )
             plt.close()
 
@@ -545,55 +477,37 @@ def visualize_top_genes_with_corr(
         if "gene_topic_corr" not in adata.varm or adata.varm["gene_topic_corr"] is None:
             raise ValueError("adata.varm['gene_topic_corr'] does not exist or is None!")
 
-        for top_n, gene in enumerate(genes_to_plot, start=1):
+        for top_n, gene in enumerate(genes[:n], start=1):
             if gene not in adata.var_names:
                 print(f"Warning: gene {gene} not in adata.var_names, skipping!")
                 continue
 
-            # Get correlation for gene
             gene_idx = np.where(adata.var_names == gene)[0][0]
             gene_corr = gene_topic_corr[gene_idx, idx]
-            
             if np.isnan(gene_corr):
-                gene_corr = 0.0  # Handle NaN
-            
-            # Generate file path (replace illegal characters)
-            gene_safe = re.sub(r'[<>:"/\\|?*]', "_", gene)
-            file_path = os.path.join(
-                output_result_dir,
-                f"Topic_{topic_idx}_No_{top_n}_Gene_{gene_safe}_corr_{gene_corr:.2f}.png"
-            )
-                
-            # Visualization
-            gene_title = [f"{gene}  \n (corr: {gene_corr:.2f})"] if show_title else ""
-            if 'spatial' in adata.uns:
-                sc.pl.spatial(
-                    adata, 
-                    color=[gene], 
-                    cmap="inferno", 
-                    img_key=None,
-                    spot_size=spot_size, 
-                    title=gene_title, 
-                    frameon=frameon, 
-                    legend_loc=legend_loc, 
-                    colorbar_loc=colorbar_loc, 
-                    show=False
-                )
-            else:
-                sc.pl.spatial(
-                    adata, 
-                    color=[gene], 
-                    cmap="inferno", 
-                    spot_size=spot_size, 
-                    title=gene_title, 
-                    frameon=frameon, 
-                    legend_loc=legend_loc, 
-                    colorbar_loc=colorbar_loc, 
-                    show=False
-                )
+                gene_corr = 0.0
 
-            if out_dir:
-                plt.savefig(file_path, dpi=600, bbox_inches='tight', pad_inches=0)
+            gene_title = [f"{gene}  \n (corr: {gene_corr:.2f})"] if show_title else ""
+            sc.pl.spatial(
+                adata_plot,
+                color=[gene],
+                cmap="inferno",
+                spot_size=spot_size,
+                title=gene_title,
+                frameon=frameon,
+                legend_loc=legend_loc,
+                colorbar_loc=colorbar_loc,
+                show=False,
+                **spatial_kwargs,
+            )
+
+            if output_result_dir:
+                gene_safe = re.sub(r'[<>:"/\\|?*]', "_", gene)
+                file_path = os.path.join(
+                    output_result_dir,
+                    f"Topic_{topic_idx}_No_{top_n}_Gene_{gene_safe}_corr_{gene_corr:.2f}.png",
+                )
+                plt.savefig(file_path, dpi=600, bbox_inches="tight", pad_inches=0)
                 plt.close()
 
 def plot_umap(df):

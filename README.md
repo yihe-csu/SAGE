@@ -60,9 +60,9 @@ See [advanced usage](./docs/advanced-usage.md) for optional settings and develop
 
 ## Version updates
 
-**[v1.2.0](https://github.com/yihe-csu/SAGE/releases/tag/v1.2.0)** reduces memory use during consensus graph construction and streamlines model training and inference. It also refines spatial gene selection and graph pruning, adds optional multi-start Mclust clustering, and updates the tutorials.
+**[v1.2.1](https://github.com/yihe-csu/SAGE/blob/main/CHANGELOG.md)** consolidates the v1.2 maintenance improvements into a clean, reproducible codebase aligned with the published paper: streamlined API, faster NMF and GCN training, reduced memory usage, cross-platform fixes, and updated tutorials.
 
-See the [changelog](./CHANGELOG.md) for the version history.
+See the [changelog](./CHANGELOG.md) for the full version history.
 
 ## Reference and Citation
 He Y, Xu Y, Ding L, et al. SAGE: Spatially Aware Gene Selection and Dual‐View Embedding Fusion for Domain Identification in Spatial Transcriptomics[J]. **_Advanced Science_**, 2026: e20333.

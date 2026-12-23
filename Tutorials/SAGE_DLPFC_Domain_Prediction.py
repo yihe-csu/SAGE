@@ -173,7 +173,7 @@ plt.savefig(f"{output_result_dir}/151673_Manual_Domain.png",bbox_inches='tight',
 plt.show()
 
 # Plot UMAP and PAGA graph
-SAGE_embed = pd.read_csv(output_result_dir+"/embedding.txt",header = None, delim_whitespace=True)
+SAGE_embed = pd.read_csv(output_result_dir + "/embedding.txt", header=None, sep=r"\s+")
 labels_true = adata.obs["ground_truth"].copy()
 SAGE_embed.index = labels_true.index
 adata.obsm["SAGE"] = SAGE_embed

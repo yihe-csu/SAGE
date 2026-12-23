@@ -3,13 +3,13 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.nn.parameter import Parameter
-from torch.utils.checkpoint import checkpoint
 from torch_geometric.nn import GCNConv
 from sklearn.cluster import KMeans
 
+
 class Encoder_GCN(nn.Module):
-    def __init__(self, in_feat, hidden_feat,out_feat, dropout=0.0, act=None):
-        super(Encoder_GCN, self).__init__()
+    def __init__(self, in_feat, hidden_feat, out_feat, dropout=0.0, act=None):
+        super().__init__()
         self.dropout = nn.Dropout(dropout)
         self.act = act
 
@@ -27,78 +27,52 @@ class Encoder_GCN(nn.Module):
         if self.act is not None:
             x = self.act(x)
         return self.fc1(self.dropout(x))
-    
+
+
 class Decoder_GCN(nn.Module):
     def __init__(self, in_feat, hidden_feat, out_feat, dropout=0.0, act=None):
-        super(Decoder_GCN, self).__init__()
+        super().__init__()
         self.dropout = nn.Dropout(dropout)
         self.act = act
 
         self.fc1 = nn.Linear(in_feat, hidden_feat)
         self.gc1 = GCNConv(hidden_feat, out_feat)
 
-    def _hidden(self, x):
+    def forward(self, x, edge_index_adj, normalized=None):
         x = self.fc1(x)
         if self.act is not None:
             x = self.act(x)
-        return self.dropout(x)
-
-    def _aggregate(self, x, normalized):
-        edges, weights = normalized
-        return self.gc1.propagate(edges, x=x, edge_weight=weights, size=None)
-
-    def forward(self, x, edge_index_adj, normalized=None):
-        x = self._hidden(x)
+        x = self.dropout(x)
         if normalized is None:
             return self.gc1(x, edge_index_adj)
-        x = self._aggregate(x, normalized)
+        edges, weights = normalized
+        x = self.gc1.propagate(edges, x=x, edge_weight=weights, size=None)
         return F.linear(x, self.gc1.lin.weight, self.gc1.bias)
-
-    def reconstruction_mse(self, z, normalized, target, block_size):
-        """Recompute only a block of gene predictions at a time in backward."""
-        hidden = self._aggregate(self._hidden(z), normalized)
-        weight = self.gc1.lin.weight
-        bias = self.gc1.bias
-        total = hidden.new_zeros(())
-        for start in range(0, target.size(1), block_size):
-            genes = slice(start, start + block_size)
-            total = total + checkpoint(
-                _reconstruction_sse, hidden, weight[genes],
-                None if bias is None else bias[genes], target[:, genes],
-                use_reentrant=False, preserve_rng_state=False,
-            )
-        return total / target.numel()
-
-
-def _reconstruction_sse(hidden, weight, bias, target):
-    return F.mse_loss(F.linear(hidden, weight, bias), target, reduction="sum")
 
 
 class InnerProductDecoder(nn.Module):
     def __init__(self):
-        super(InnerProductDecoder, self).__init__()
+        super().__init__()
 
     def forward(self, z):
-        adj_reconstructed = torch.sigmoid(torch.matmul(z, z.t()))  # Decode edges by inner product
-        return adj_reconstructed
+        return torch.sigmoid(torch.matmul(z, z.t()))
 
 
-class AttentionLayer(torch.nn.Module):
-    
+class AttentionLayer(nn.Module):
     def __init__(self, in_feat, out_feat, dropout=0.0, act=F.relu):
-        super(AttentionLayer, self).__init__()
+        super().__init__()
         self.in_feat = in_feat
         self.out_feat = out_feat
-        
+
         self.w_omega = Parameter(torch.FloatTensor(in_feat, out_feat))
         self.u_omega = Parameter(torch.FloatTensor(out_feat, 1))
-        
+
         self.reset_parameters()
-    
+
     def reset_parameters(self):
         torch.nn.init.xavier_uniform_(self.w_omega)
         torch.nn.init.xavier_uniform_(self.u_omega)
-        
+
     def forward(self, emb1, emb2):
         views = torch.stack((emb1, emb2), dim=1)
         scores = (torch.tanh(views @ self.w_omega) @ self.u_omega).squeeze(-1)
@@ -107,36 +81,30 @@ class AttentionLayer(torch.nn.Module):
 
 
 class SAGE_model(nn.Module):
-    
-    def __init__(
-        self, dim_in_features, dim_hid_features, dim_out_features, dropout=0.0, act=None, *,
-        activation="none", activation_scope="both",
-    ):
+    def __init__(self, dim_in_features, dim_hid_features, dim_out_features, dropout=0.0, act=None):
         super().__init__()
         self.dim_in_features = dim_in_features
         self.dim_hid_features = dim_hid_features
         self.dim_out_features = dim_out_features
         self.dropout = dropout
-        if activation not in {"none", "relu"}:
-            raise ValueError("activation must be none or relu.")
-        if activation_scope not in {"both", "encoder", "decoder"}:
-            raise ValueError("activation_scope must be both, encoder, or decoder.")
-        # Keep the historical PReLU weight in the state dict for older checkpoints.
+        # Keep the historical PReLU parameter for backward-compatible checkpoint loading.
         self.act = nn.PReLU() if act is None else act
-        encoder_act = F.relu if activation == "relu" and activation_scope != "decoder" else None
-        decoder_act = F.relu if activation == "relu" and activation_scope != "encoder" else None
-        encoder = (self.dim_in_features, self.dim_hid_features, self.dim_out_features)
-        decoder = (self.dim_out_features, self.dim_hid_features, self.dim_in_features)
-        self.encode_gcn_coord = Encoder_GCN(*encoder, dropout=dropout, act=encoder_act)
-        self.encode_gcn_feat = Encoder_GCN(*encoder, dropout=dropout, act=encoder_act)
-        self.decode_gcn = Decoder_GCN(*decoder, dropout=dropout, act=decoder_act)
-        self.decode_gcn_att = Decoder_GCN(*decoder, dropout=dropout, act=decoder_act)
 
-        self.attentionlayer = AttentionLayer(self.dim_out_features,self.dim_out_features)
-        
+        self.encode_gcn_coord = Encoder_GCN(dim_in_features, dim_hid_features, dim_out_features, dropout=dropout)
+        self.encode_gcn_feat = Encoder_GCN(dim_in_features, dim_hid_features, dim_out_features, dropout=dropout)
+        self.decode_gcn = Decoder_GCN(dim_out_features, dim_hid_features, dim_in_features, dropout=dropout)
+        self.decode_gcn_att = Decoder_GCN(dim_out_features, dim_hid_features, dim_in_features, dropout=dropout)
+        self.attentionlayer = AttentionLayer(dim_out_features, dim_out_features)
+
     def forward(
-        self, features, adj_coord_ei, adj_feat_ei, adj_combine_ei, *,
-        normalized_graphs=None, reconstruct=True,
+        self,
+        features,
+        adj_coord_ei,
+        adj_feat_ei,
+        adj_combine_ei,
+        *,
+        normalized_graphs=None,
+        reconstruct=True,
     ):
         coord, feat, combined = normalized_graphs or (None, None, None)
         emb_latent_coord = self.encode_gcn_coord(features, adj_coord_ei, coord)
@@ -156,27 +124,12 @@ class SAGE_model(nn.Module):
             )
         return results
 
-    def reconstruction_losses(self, outputs, normalized_graphs, target, block_size):
-        decoders = (self.decode_gcn, self.decode_gcn, self.decode_gcn_att)
-        return tuple(
-            decoder.reconstruction_mse(outputs[f"emb_latent_{view}"], graph, target, block_size)
-            for view, decoder, graph in zip(("coord", "feat", "att"), decoders, normalized_graphs)
-        )
-
     def bce_loss(self, adj_reconstructed, adj_original):
-  
-        # Convert to float type
-        adj_original = adj_original.to(torch.float32)
-        adj_reconstructed = adj_reconstructed.to(torch.float32)
-
-        # BCE loss, calculate the difference between the reconstructed probability of each node pair and the original adjacency matrix
-        loss = F.binary_cross_entropy(adj_reconstructed, adj_original)
-
-        return loss
+        return F.binary_cross_entropy(adj_reconstructed.to(torch.float32), adj_original.to(torch.float32))
 
     def calc_graph_loss(self, results, adj_coord, adj_feat, *, edge_index=False):
         """Compute the weighted positive-edge BCE for the two graph views."""
-        z = results['emb_latent_att']
+        z = results["emb_latent_att"]
         if edge_index:
             coord_src, coord_dst = adj_coord
             feat_src, feat_dst = adj_feat
@@ -190,22 +143,16 @@ class SAGE_model(nn.Module):
         loss_feat = F.binary_cross_entropy(feat_prob, torch.ones_like(feat_prob))
         return 0.3 * loss_coord + 0.7 * loss_feat
 
-    def calc_attn_reg(self, results, mode="per_spot"):
-        alpha = results["alpha"]
-        if mode == "global":
-            alpha = alpha.mean(dim=0)
-        elif mode != "per_spot":
-            raise ValueError("attention_balance must be per_spot or global.")
-        return (alpha - 0.5).square().mean()
+    def calc_attn_reg(self, results):
+        return (results["alpha"] - 0.5).square().mean()
+
 
 def _balanced_assignments(log_scores, n_iters):
     """Balance cluster mass to N/K while returning probability rows."""
     n, k = log_scores.shape
     log_total = log_scores.new_tensor(n / k).log()
     for _ in range(n_iters):
-        log_scores = log_scores + (
-            log_total - torch.logsumexp(log_scores, dim=0, keepdim=True)
-        )
+        log_scores = log_scores + (log_total - torch.logsumexp(log_scores, dim=0, keepdim=True))
         log_scores = log_scores - torch.logsumexp(log_scores, dim=1, keepdim=True)
     return log_scores.exp()
 

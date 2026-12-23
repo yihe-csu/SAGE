@@ -129,7 +129,17 @@ SAGE.utils.clustering(adata,
                      refinement=False)
 
 # Save result
-adata = sc.read(output_result_dir+'/result.h5') # Read data
+adata.write_h5ad(output_result_dir + "/result.h5")
+clusters = adata.obs["domain"]
+clusters.to_csv(output_result_dir + "/clusters.csv", header=False)
+embedding = adata.obsm["emb_latent_att"]
+np.savetxt(output_result_dir + "/embedding.txt", embedding)
+SAGE.utils.export_H_zscore_to_csv(adata, out_dir=output_process_dir)
+SAGE.utils.export_Corr_to_csv(adata, out_dir=output_process_dir)
+
+# Plot clustering results
+adata = sc.read(output_result_dir + "/result.h5") # Read data
+adata.obs["domain"] = adata.obs["domain"].astype(str).astype("category")
 plt.rcParams["figure.figsize"] = (8,8)
 plt.rcParams['font.size'] = 10
 labels_pred = adata.obs["domain"]
@@ -150,8 +160,8 @@ custom_palette = [
     '#154360',  '#145A32'
 ]
 
-cluster_palette = {int(cluster): custom_palette[i % len(custom_palette)] 
-                   for i, cluster in enumerate(adata.obs['domain'].unique())}
+cluster_palette = {str(cluster): custom_palette[i % len(custom_palette)]
+                   for i, cluster in enumerate(adata.obs['domain'].cat.categories)}
 sc.pl.spatial(adata, 
             img_key = None, 
             spot_size = 160,
@@ -198,7 +208,7 @@ plt.savefig(f"{output_result_dir}/Domain_23_marker_genes.png",bbox_inches='tight
 adata = sc.read(output_result_dir+'/result.h5')
 adata.var_names_make_unique()
 
-SAGE_embed = pd.read_csv(output_result_dir+"/embedding.txt",header = None, delim_whitespace=True)
+SAGE_embed = pd.read_csv(output_result_dir + "/embedding.txt", header=None, sep=r"\s+")
 labels_true = adata.obs["domain"].copy()
 SAGE_embed.index = labels_true.index
 adata.obsm["SAGE"] = SAGE_embed

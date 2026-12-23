@@ -147,7 +147,8 @@ SAGE.utils.export_H_zscore_to_csv(adata, out_dir=output_process_dir)
 SAGE.utils.export_Corr_to_csv(adata, out_dir=output_process_dir)
 
 # Plot clustering results
-adata = sc.read(output_result_dir+'/result.h5') # Read data
+adata = sc.read(output_result_dir + "/result.h5") # Read data
+adata.obs["domain"] = adata.obs["domain"].astype(str).astype("category")
 custom_palette = [
     '#F4E8B8',  '#EEC30E',  '#8F0100',  '#058187',  '#0C4DA7',  
     '#B44541',  '#632621',  '#92C7A3',  '#D98882',  '#6A93CB',  
@@ -156,8 +157,8 @@ custom_palette = [
     '#FF6F61',  '#D32F2F',  '#1976D2',  '#388E3C',  '#FBC02D', 
     '#8E24AA',  '#0288D1',  '#7B1FA2',  '#F57C00',  '#C2185B'
 ]
-cluster_palette = {int(cluster): custom_palette[i % len(custom_palette)] 
-                   for i, cluster in enumerate(adata.obs['domain'].unique())}
+cluster_palette = {str(cluster): custom_palette[i % len(custom_palette)]
+                   for i, cluster in enumerate(adata.obs['domain'].cat.categories)}
 
 plt.rcParams["figure.figsize"] = (4,4)
 plt.rcParams['font.size'] = 10
@@ -209,9 +210,10 @@ SAGE.plot.plot_marker_genes(
 plt.savefig(f"{output_result_dir}/Domain_13_marker_genes.png",bbox_inches='tight', dpi=1200,pad_inches =0)
 
 # Plot UMAP and PAGA graph
-adata = sc.read(output_result_dir+'/result.h5')
+adata = sc.read(output_result_dir + "/result.h5")
+adata.obs["domain"] = adata.obs["domain"].astype(str).astype("category")
 adata.var_names_make_unique()
-SAGE_embed = pd.read_csv(output_result_dir+"/embedding.txt",header = None, delim_whitespace=True)
+SAGE_embed = pd.read_csv(output_result_dir + "/embedding.txt", header=None, sep=r"\s+")
 labels_true = adata.obs["domain"].copy()
 SAGE_embed.index = labels_true.index
 adata.obsm["SAGE"] = SAGE_embed
@@ -240,8 +242,8 @@ umap_coords = pd.DataFrame(adata.obsm['X_umap'],
                            index=adata.obs.index,
                            columns=['UMAP1', 'UMAP2'])
 
-clusters = adata.obs['domain'].astype(int)
-cluster_centers = umap_coords.groupby(clusters).mean()
+clusters = adata.obs['domain']
+cluster_centers = umap_coords.groupby(clusters, observed=False).mean().reindex(clusters.cat.categories)
 
 sc.pl.paga(adata,
            color='domain',

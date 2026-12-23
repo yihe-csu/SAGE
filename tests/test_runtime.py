@@ -23,7 +23,7 @@ def example():
     a.obsm["W_nmf"] = rng.random((24, 3))
     a.varm["H_nmf"] = rng.random((60, 3)) ** 8
     a.uns["final_topics"] = [2, 0]
-    a.uns["sorted_indices_imp"] = [(2, .6), (0, .3), (1, .1)]
+    a.uns["sorted_indices_imp"] = [(2, 0.6), (0, 0.3), (1, 0.1)]
     a.obs["pre_domain"] = np.arange(24) % 3
     graph = sp.diags([np.ones(23)] * 2, [-1, 1], format="csr")
     a.obsm["adj_opt"] = graph
@@ -47,27 +47,32 @@ class RuntimeTests(unittest.TestCase):
 
     def test_edges(self):
         a = example()
-        g = sp.coo_matrix(([2., 1., -1., 0., 4.], ([4, 3, 3, 2, 1], [0, 1, 1, 0, 3])),
-                          shape=(24, 24)).tocsr()
+        g = sp.coo_matrix(
+            ([2.0, 1.0, -1.0, 0.0, 4.0], ([4, 3, 3, 2, 1], [0, 1, 1, 0, 3])),
+            shape=(24, 24),
+        ).tocsr()
         g.sort_indices()
         a.obsm["adj_opt"] = g
         model = SAGE.SAGE(a)
-        for graph, edges in [(g, model.adj_edge_index),
-                             (a.obsm["adj_feat"], model.adj_feat_edge_index),
-                             (g + a.obsm["adj_feat"], model.adj_combine_index)]:
+        for graph, edges in [
+            (g, model.adj_edge_index),
+            (a.obsm["adj_feat"], model.adj_feat_edge_index),
+            (g + a.obsm["adj_feat"], model.adj_combine_index),
+        ]:
             expected = torch.tensor(graph.toarray(), dtype=torch.float32).nonzero().t()
             self.assertTrue(torch.equal(edges, expected))
 
     def test_sparse_graph_loss_matches_dense_value_and_gradient(self):
         a = example()
-        # A view with an isolated node, signed edges and a pre-existing self-loop.
         a.obsm["adj_opt"] = sp.csr_matrix(
-            ([2., -1., 3., 4.], ([0, 0, 1, 2], [0, 1, 0, 1])), shape=(24, 24)
+            ([2.0, -1.0, 3.0, 4.0], ([0, 0, 1, 2], [0, 1, 0, 1])), shape=(24, 24)
         )
         trainer = SAGE.SAGE(a)
         net = SAGE.SAGE_model(trainer.dim_input, trainer.dim_hid, trainer.dim_output)
-        for dense_adj, edges in ((trainer.adj, trainer._coord_loss_edges),
-                                 (trainer.adj_feat, trainer._feat_loss_edges)):
+        for dense_adj, edges in (
+            (trainer.adj, trainer._coord_loss_edges),
+            (trainer.adj_feat, trainer._feat_loss_edges),
+        ):
             self.assertTrue(torch.equal((dense_adj > 0).nonzero().T, edges))
         z = torch.randn((a.n_obs, trainer.dim_output), requires_grad=True)
         outputs = {"emb_latent_att": z}
@@ -85,8 +90,15 @@ class RuntimeTests(unittest.TestCase):
             out = m.train()
             self.assertEqual(forward.call_count, 2)
         self.assertTrue({"adj", "adj_feat", "graph_neigh"}.isdisjoint(vars(m)))
-        for key in ("emb_rec_coord", "emb_rec_feat", "emb_rec_att", "emb_latent_coord",
-                    "emb_latent_feat", "emb_latent_att", "alpha"):
+        for key in (
+            "emb_rec_coord",
+            "emb_rec_feat",
+            "emb_rec_att",
+            "emb_latent_coord",
+            "emb_latent_feat",
+            "emb_latent_att",
+            "alpha",
+        ):
             self.assertTrue(np.isfinite(out.obsm[key]).all())
 
     def test_bad_input(self):
@@ -95,11 +107,16 @@ class RuntimeTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "adj_feat"):
             SAGE.SAGE(a)
 
-    def test_tutorial_signatures(self):
+    def test_tutorials_signatures_and_sanity(self):
         tutorials = list((Path(__file__).resolve().parents[1] / "Tutorials").glob("*.py"))
         self.assertGreaterEqual(len(tutorials), 4)
         for path in tutorials:
-            tree = ast.parse(path.read_text(encoding="utf-8-sig"))
+            self.assertNotIn(" ", path.name, f"Tutorial filename contains spaces: {path.name}")
+            source = path.read_text(encoding="utf-8-sig")
+            self.assertNotIn("delim_whitespace", source)
+            if "result.h5" in source:
+                self.assertIn("write_h5ad", source, f"{path.name} reads result.h5 without saving it")
+            tree = ast.parse(source)
             for call in ast.walk(tree):
                 if not isinstance(call, ast.Call):
                     continue
@@ -113,8 +130,9 @@ class RuntimeTests(unittest.TestCase):
 
     def test_consensus(self):
         a = example()
-        SAGE.consensus_clustering(a, method="kmeans", resolution_range=(2, 5),
-                                  refinement=False, block_size=5)
+        SAGE.consensus_clustering(
+            a, method="kmeans", resolution_range=(2, 5), refinement=False, block_size=5
+        )
         labels = a.obsm["clusters_results"].iloc[:, :3].to_numpy()
         expected = (labels[:, None, :] == labels[None, :, :]).mean(axis=2)
         np.fill_diagonal(expected, 0)
@@ -126,42 +144,24 @@ class RuntimeTests(unittest.TestCase):
         baseline = leiden.find_partition(graph, leiden.SurpriseVertexPartition, weights="weight", seed=42)
         np.testing.assert_array_equal(a.obs["pre_domain"].to_numpy(), baseline.membership)
 
-    def test_mclust_multistart_skips_failed_fit_and_keeps_first_likelihood_tie(self):
+    def test_mclust_wrapper(self):
         a = example()
         calls = []
         r = MagicMock()
         r.__getitem__.return_value = calls.append
         labels = np.tile([1, 2], a.n_obs // 2)
-
-        def fit(data, clusters, model_name):
-            seed = calls[-1]
-            if seed == 99:
-                raise RuntimeError("Mclust did not converge")
-            likelihood = -10. if seed in (7, 13) else -20.
-            classification = labels if seed == 7 else labels[::-1]
-            return SimpleNamespace(rx2={"loglik": [likelihood], "classification": classification}.__getitem__)
-
-        r.return_value = fit
+        r.return_value = lambda data, clusters, model_name: SimpleNamespace(
+            rx2={"classification": labels}.__getitem__
+        )
         numpy2ri = SimpleNamespace(converter=SimpleNamespace(py2rpy=np.asarray))
         robjects = SimpleNamespace(r=r, numpy2ri=numpy2ri)
-        modules = {"rpy2": SimpleNamespace(robjects=robjects), "rpy2.robjects": robjects,
-                   "rpy2.rinterface_lib.embedded": SimpleNamespace(RRuntimeError=RuntimeError)}
+        modules = {"rpy2": SimpleNamespace(robjects=robjects), "rpy2.robjects": robjects}
         with patch.dict("sys.modules", modules):
             with patch("SAGE.utils.refine_label", return_value=list(map(str, labels))) as refine:
-                SAGE.clustering(a, a.obsm["X_pca"], n_clusters=2, refinement=True,
-                                 mclust_seeds=(42, 99, 7, 13, 7))
+                SAGE.clustering(a, a.obsm["X_pca"], n_clusters=2, refinement=True)
                 refine.assert_called_once()
-            self.assertEqual(calls, [42, 99, 7, 13])
+            self.assertEqual(calls, [42])
             np.testing.assert_array_equal(a.obs["domain_raw"].to_numpy(), labels)
-            selection = a.uns["sage_mclust_selection"]
-            self.assertEqual(selection["selected_seed"], 7)
-            np.testing.assert_array_equal(selection["log_likelihoods"], [-20., np.nan, -10., -10.])
-            with self.assertRaisesRegex(RuntimeError, "No successful Mclust initialization"):
-                SAGE.clustering(a, a.obsm["X_pca"], n_clusters=2, mclust_seeds=(99,))
-            self.assertEqual(a.uns["sage_mclust_selection"]["selected_seed"], 7)
-            SAGE.clustering(a, a.obsm["X_pca"], n_clusters=2)
-            self.assertEqual(calls[-1], 42)
-            self.assertNotIn("sage_mclust_selection", a.uns)
 
     def test_checkpoint_on_fresh_instance(self):
         a = example()
@@ -175,3 +175,7 @@ class RuntimeTests(unittest.TestCase):
         self.assertFalse(restored.model.training)
         for name, value in trained.model.state_dict().items():
             self.assertTrue(torch.equal(value, restored.model.state_dict()[name]))
+
+
+if __name__ == "__main__":
+    unittest.main()

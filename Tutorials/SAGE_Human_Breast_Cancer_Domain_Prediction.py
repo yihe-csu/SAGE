@@ -149,7 +149,8 @@ SAGE.utils.export_H_zscore_to_csv(adata, out_dir=output_process_dir)
 SAGE.utils.export_Corr_to_csv(adata, out_dir=output_process_dir)
 
 # Plot clustering results
-adata = sc.read(output_result_dir+'/result.h5') # Read data
+adata = sc.read(output_result_dir + "/result.h5") # Read data
+adata.obs["domain"] = adata.obs["domain"].astype(str).astype("category")
 combine_palette ={
     '1': '#632621',            '6': '#92C7A3',           '11': '#EEC30E',           '16': '#CCB9A1',
     '2': '#0B3434',            '7': '#F0C94A',           '12': '#B44541',           '17': '#3C4F76',

@@ -1,6 +1,5 @@
 from . import _seeds
 from ._graphs import spatial_neighbors
-from numbers import Integral
 import numpy as np
 import pandas as pd
 import scipy.sparse as sp
@@ -17,86 +16,41 @@ import time
 import os
 import re
 
-def mclust_R(adata, data, num_cluster, modelNames='EEE', random_seed=_seeds.DEFAULT_SEED, *, seeds=None):
-    """Cluster with R Mclust and optionally select the best initialization by likelihood."""
-    if seeds is not None:
-        try:
-            seeds = tuple(seeds)
-        except TypeError as error:
-            raise ValueError("seeds must be a nonempty iterable of R integer seeds.") from error
-        limit = np.iinfo(np.int32)
-        if not seeds or any(isinstance(seed, (bool, np.bool_)) or not isinstance(seed, Integral)
-                            or not limit.min < seed <= limit.max for seed in seeds):
-            raise ValueError("seeds must be a nonempty iterable of R integer seeds.")
-        seeds = tuple(dict.fromkeys(int(seed) for seed in seeds))
+def mclust_R(adata, data, num_cluster, modelNames="EEE", random_seed=_seeds.DEFAULT_SEED):
+    """Cluster with R Mclust using explicit rpy2 NumPy conversion."""
     try:
         from rpy2 import robjects
         from rpy2.robjects import numpy2ri
-        from rpy2.rinterface_lib.embedded import RRuntimeError
     except (ImportError, OSError, ValueError) as error:
         raise RuntimeError("Mclust requires R, the R mclust package, and SAGE's mclust extra.") from error
     robjects.r.library("mclust")
-    r_random_seed = robjects.r['set.seed']
+    r_random_seed = robjects.r["set.seed"]
     # Bind the matrix to a symbol for Mclust's input expression inspection.
     rmclust = robjects.r(
         "function(data, G, modelNames) mclust::Mclust(data, G = G, modelNames = modelNames)"
     )
     r_data = numpy2ri.converter.py2rpy(np.asarray(data))
-
-    def fit(seed):
-        r_random_seed(seed)
-        return rmclust(r_data, num_cluster, modelNames)
-
-    if seeds is None:
-        labels = np.asarray(fit(random_seed).rx2("classification"), dtype=int)
-        metadata = None
-    else:
-        likelihoods = np.full(len(seeds), np.nan)
-        best_likelihood = -np.inf
-        failures = []
-        for i, seed in enumerate(seeds):
-            try:
-                candidate = fit(seed)
-                likelihood = float(candidate.rx2("loglik")[0])
-                assignment = np.asarray(candidate.rx2("classification"), dtype=int)
-                if not np.isfinite(likelihood) or assignment.shape != (adata.n_obs,):
-                    raise ValueError("Invalid Mclust likelihood or classification.")
-            except (RRuntimeError, AttributeError, IndexError, TypeError, ValueError) as error:
-                failures.append(f"{seed}: {error}")
-                continue
-            likelihoods[i] = likelihood
-            if likelihood > best_likelihood:
-                labels, selected_seed, best_likelihood = assignment, seed, likelihood
-        if not np.isfinite(best_likelihood):
-            raise RuntimeError("No successful Mclust initialization. " + "; ".join(failures))
-        metadata = {"seeds": np.asarray(seeds), "log_likelihoods": likelihoods,
-                    "selected_seed": selected_seed}
-
-    adata.obs['mclust'] = pd.Categorical(labels)
-    if metadata is None:
-        adata.uns.pop("sage_mclust_selection", None)
-    else:
-        adata.uns["sage_mclust_selection"] = metadata
+    r_random_seed(random_seed)
+    labels = np.asarray(rmclust(r_data, num_cluster, modelNames).rx2("classification"), dtype=int)
+    adata.obs["mclust"] = pd.Categorical(labels)
     return adata
 
 
-def clustering(adata, data, method='mclust', n_clusters=7, radius=50, res=1, refinement=False, *, mclust_seeds=None):
-    """Cluster an embedding, with optional likelihood-based Mclust initialization."""
-    if mclust_seeds is not None and method != "mclust":
-        raise ValueError("mclust_seeds requires method='mclust'.")
-    if method == 'mclust':
-        adata = mclust_R(adata, data=data, num_cluster=n_clusters, seeds=mclust_seeds)
-        adata.obs['domain'] = adata.obs['mclust']
+def clustering(adata, data, method="mclust", n_clusters=7, radius=50, res=1, refinement=False):
+    """Cluster an embedding and optionally refine labels with spatial majority voting."""
+    if method == "mclust":
+        adata = mclust_R(adata, data=data, num_cluster=n_clusters)
+        adata.obs["domain"] = adata.obs["mclust"]
         print(f">>> Clustering completed using mclust with {n_clusters} clusters.")
-        print(f">>> adata.obsm['domain'] & ['mclust'] generate!")
+        print(">>> adata.obs['domain'] & ['mclust'] generated!")
 
-    elif method == 'kmeans':
+    elif method == "kmeans":
         Kmeans = KMeans(n_clusters=n_clusters, random_state=_seeds.DEFAULT_SEED, n_init=10)
         cluster_labels = Kmeans.fit_predict(data)
-        adata.obs['Kmeans'] = cluster_labels
-        adata.obs['domain'] = adata.obs['Kmeans']
+        adata.obs["Kmeans"] = cluster_labels
+        adata.obs["domain"] = adata.obs["Kmeans"]
         print(f">>> Clustering completed using Kmeans with {n_clusters} clusters.")
-        print(f">>> adata.obsm['domain'] & ['Kmeans'] generate!")
+        print(">>> adata.obs['domain'] & ['Kmeans'] generated!")
 
     elif method in {"leiden", "louvain"}:
         if data.shape[0] != adata.n_obs or adata.n_obs < 2:
@@ -147,12 +101,21 @@ def perform_nmf(adata, n_topics=20, random_state=_seeds.DEFAULT_SEED, max_iter=5
     # Start timing
     start_time = time.time()
 
-    X = adata.X.tocsr() if sp.issparse(adata.X) else np.asarray(adata.X)
-    values = X.data if sp.issparse(X) else X
+    X = adata.X
+    if sp.issparse(X):
+        X = X.tocsr()
+        values = X.data
+    else:
+        X = np.asarray(X)
+        values = X
     if not 1 <= n_topics <= min(X.shape):
         raise ValueError("n_topics must be between 1 and the smaller dimension of adata.X.")
     if not np.isfinite(values).all() or (values < 0).any():
         raise ValueError("NMF requires finite, nonnegative expression.")
+
+    # Dense float32 is ~3x faster in scikit-learn NMF for typical ST matrices; keep sparse for huge datasets.
+    if sp.issparse(X) and X.shape[0] * X.shape[1] <= 100_000_000:
+        X = X.toarray().astype(np.float32, copy=False)
     
     # Define NMF model
     nmf_model = NMF(n_components=n_topics, init='nndsvd', random_state=random_state, max_iter=max_iter)
@@ -473,24 +436,20 @@ def get_sorted_rank_matrix(H_nmf_filtered_norm):
     return sorted_rank_matrix
 
 def filter_genes_by_mri(adata, Svgs_dict, mri_percentile=25, reverse=True):
-
-    # Get MRI values for all genes and match with gene names
     genes_mri = adata.var["genes_mri"]
-    
-    # Combine gene names in genes_mri and Svgs_dict
-    genes_mri_dict = {gene: genes_mri[gene] for gene in Svgs_dict.keys()}
-    
-    # Sort genes by MRI value, from low to high
-    sorted_genes_by_mri = sorted(genes_mri_dict.items(), key=lambda x: x[1], reverse=reverse)
-    
-    # Calculate the number of genes to remove, remove the lowest 25% MRI genes
+    genes_mri_dict = {gene: float(genes_mri[gene]) for gene in Svgs_dict.keys()}
+
+    # Sort NaN deterministically to the removed end so Python's sort never sees incomparable keys.
+    nan_key = np.inf if reverse else -np.inf
+    sorted_genes_by_mri = sorted(
+        genes_mri_dict.items(),
+        key=lambda x: nan_key if np.isnan(x[1]) else x[1],
+        reverse=reverse,
+    )
+
     num_to_remove = int(len(sorted_genes_by_mri) * mri_percentile / 100)
-    
-    # Get genes to keep (exclude the lowest 25% MRI genes)
     retained = dict(sorted_genes_by_mri[num_to_remove:])
-    genes_to_keep = {gene: rank_sum for gene, rank_sum in Svgs_dict.items() if gene in retained}
-    
-    return genes_to_keep
+    return {gene: rank_sum for gene, rank_sum in Svgs_dict.items() if gene in retained}
 
 def get_genes_at_percentiles(adata, H_nmf_filtered_norm, sorted_indices, genes_counts_list, sorted_rank_matrix, lower_percentile=15, upper_percentile=95):
 
@@ -516,15 +475,16 @@ def get_genes_at_percentiles(adata, H_nmf_filtered_norm, sorted_indices, genes_c
         target_sum_lower = total_sum * (lower_percentile / 100)
         target_sum_upper = total_sum * (upper_percentile / 100)
         
-        cumulative_sum = 0
-        # Traverse sorted_gene_Imp to find the index where the cumulative sum equals or exceeds target_sum
+        idx_lower = len(sorted_gene_Imp) - 1
+        cumulative_sum = 0.0
         for idx, value in enumerate(sorted_gene_Imp):
             cumulative_sum += value
             if cumulative_sum >= target_sum_lower:
                 idx_lower = idx
                 break
 
-        cumulative_sum = 0
+        idx_upper = len(sorted_gene_Imp) - 1
+        cumulative_sum = 0.0
         for idx, value in enumerate(sorted_gene_Imp):
             cumulative_sum += value
             if cumulative_sum >= target_sum_upper:
@@ -718,10 +678,9 @@ def export_H_zscore_to_csv(adata, out_dir):
                                index=genes, 
                                columns=original_topics_index)
     
-    if out_dir:
-        os.makedirs(out_dir, exist_ok=True)
-        output_result = out_dir + f"\\Zscore_genes_topics.csv"
-    # Write DataFrame to CSV file
+    target_dir = out_dir or "."
+    os.makedirs(target_dir, exist_ok=True)
+    output_result = os.path.join(target_dir, "Zscore_genes_topics.csv")
     H_zscore_df.to_csv(output_result)
     print(f"Zscore CSV file has been saved to {output_result}")
 
@@ -744,10 +703,9 @@ def export_Corr_to_csv(adata, out_dir):
                            index=genes, 
                            columns=original_topics_index)
     
-    if out_dir:
-        os.makedirs(out_dir, exist_ok=True)
-        output_result = out_dir + f"\\Corr_genes_topics.csv"
-    # Write DataFrame to CSV file
+    target_dir = out_dir or "."
+    os.makedirs(target_dir, exist_ok=True)
+    output_result = os.path.join(target_dir, "Corr_genes_topics.csv")
     Corr_df.to_csv(output_result)
     print(f"Corr CSV file has been saved to {output_result}")
 

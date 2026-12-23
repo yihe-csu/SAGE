@@ -72,18 +72,11 @@ def optimize_cut_adj_matrix(adata, threshold=0.2, min_neighbors=1):
 
 ################# feature graph #################
 
-def construct_interaction_by_feat(adata, n_neighbors=7, *, feature_rep="X_pca", candidate_k=7,
-                                  base_graph="adj", block_size=256):
-    if feature_rep == "topic":
-        embedding = adata.obsm["W_nmf_norm"][:, adata.uns["final_topics"]]
-    else:
-        if feature_rep not in adata.obsm:
-            raise ValueError(f"Missing adata.obsm[{feature_rep!r}] for feature graph construction.")
-        embedding = adata.obsm[feature_rep]
-    top_neighbors = cosine_topk(embedding, candidate_k, block_size)
-    n = adata.n_obs
-    base_adj = sp.csr_matrix((n, n)) if base_graph is None else pairwise(adata, base_graph)
-    return _add_feature_edges(base_adj, pairwise(adata, "consensus_freq"), top_neighbors, n_neighbors)
+def construct_interaction_by_feat(adata, n_neighbors=7, *, block_size=256):
+    if "X_pca" not in adata.obsm:
+        raise ValueError("Missing adata.obsm['X_pca'] for feature graph construction.")
+    top_neighbors = cosine_topk(adata.obsm["X_pca"], 7, block_size)
+    return _add_feature_edges(pairwise(adata, "adj"), pairwise(adata, "consensus_freq"), top_neighbors, n_neighbors)
 
 
 def _add_feature_edges(adj, consensus, top_neighbors, max_added_degree):
@@ -191,7 +184,7 @@ def topics_selection(adata, n_topics=10, *, moran_threshold=0.2, rf_drop_fractio
     adata, topic_mri_list = utils.calculate_MRI_for_topics(adata)
     adata = utils.filter_and_update_nmf_topics(adata, topic_mri_list, threshold=moran_threshold)
     
-    print(">>> Stpe3: Filtering based on Random Forest importances...")
+    print(">>> Step3: Filtering based on Random Forest importances...")
     sorted_indices, sorted_importance = utils.fit_rf_and_extract_importance(adata)
     final_topics_list = utils.filter_top_topics_by_importance(adata, threshold=rf_drop_fraction)
 
@@ -211,8 +204,8 @@ def genes_selection(adata, n_genes=3000, lower_p=15, upper_p=95, *, compute_mark
     adata = utils.create_genes_add_column(adata, n_max=n_genes // 4)
     adata = utils.create_genes_del_column(adata, n_max=n_genes // 4)
     adata = utils.create_HSGs_column(adata)
-    print('>>> HSGs selected!')
-    print(">>> adata.uns['HSG'] generate!")
+    print(">>> HSGs selected!")
+    print(">>> adata.var['HSG'] generated!")
 
     if not compute_markers:
         return adata
@@ -289,24 +282,25 @@ def fix_seed(seed):
     
 
 def consensus_clustering(
-    adata, 
-    method='leiden', 
-    resolution_range=(1.0, 5.0, 0.1), 
-    n_neighbors=7, 
-    use_rep='X_pca', 
-    dims=25, 
-    radius=20, 
+    adata,
+    method="leiden",
+    resolution_range=(1.0, 5.0, 0.1),
+    n_neighbors=7,
+    use_rep="X_pca",
+    dims=25,
+    radius=20,
     refinement=True,
     *,
     random_seed=None,
-    consensus_mode='full',
+    consensus_mode="full",
     consensus_k=15,
     block_size=256,
-    run_key=None,
 ):
-    """Store the current consensus run and optionally retain a named snapshot."""
-    if run_key is not None and (not isinstance(run_key, str) or not run_key or "/" in run_key):
-        raise ValueError("run_key must be a nonempty string without '/' or None.")
+    """Run multi-resolution consensus clustering and store pre_domain and consensus_freq.
+
+    Note: ``dims`` limits the leading components passed to ``mclust``; ``leiden`` and
+    ``kmeans`` use ``adata.obsm[use_rep]`` directly for parity with the published workflow.
+    """
     seed = _seeds.DEFAULT_SEED if random_seed is None else random_seed
     consensus_seed = _seeds.CONSENSUS_SEED if random_seed is None else random_seed
     cluster_labels = []       # Store labels for DataFrame
@@ -417,10 +411,6 @@ def consensus_clustering(
         "consensus_mode": consensus_mode, "consensus_k": consensus_k, "block_size": block_size,
     }
 
-    if run_key is not None:
-        adata.obsm[f"clusters_results_{run_key}"] = clusters_df.copy()
-        adata.uns.setdefault("sage_consensus_runs", {})[run_key] = adata.uns["sage_consensus_config"].copy()
-
     print(">>> adata.obs['pre_domain'] generated!")
     print(">>> adata.obsp['consensus_freq'] generated!")
     print(">>> adata.obsm['clusters_results'] generated!")
@@ -483,25 +473,16 @@ def optimize_graph_topology(
     n_neig_feat=20,
     verbose=False,
     use_rep=None,
-    *,
-    feature_rep="X_pca",
-    candidate_k=7,
-    max_added_degree=None,
-    feature_base="original",
-    block_size=256,
 ):
-
-    if feature_base not in {"original", "pruned", "independent"}:
-        raise ValueError("feature_base must be original, pruned, or independent.")
     if verbose and (use_rep is None or use_rep not in adata.obs):
         raise ValueError("verbose diagnostics require an existing ground-truth column in use_rep.")
     # ----- Step 1: Construct initial coord-based graph -----
     construct_interaction_KNN(adata, n_neighbors=n_neig_coord)
-    
+
     adj_opt, opt_info_1, cut_spots = optimize_cut_adj_matrix(
         adata,
         threshold=cut_side_thr,
-        min_neighbors=min_neighbor
+        min_neighbors=min_neighbor,
     )
     adata.obsp["adj_opt"] = adj_opt
     adata.obs["cut_spots"] = cut_spots
@@ -509,8 +490,6 @@ def optimize_graph_topology(
     print(">>> adata.obsp['adj_opt'] generated!")
 
     if verbose:
-        if use_rep is None:
-            raise ValueError("`use_rep` must be specified when verbose=True.")
         print(f"Removed edges (cut-side): {opt_info_1['removed_edges']}")
         adj = pairwise(adata, "adj")
         ground_truth = adata.obs[use_rep].values
@@ -518,19 +497,8 @@ def optimize_graph_topology(
         print(f"Cut-side accuracy: {acc_cut:.3f}")
 
     # ----- Step 2: Construct feature-based graph -----
-    max_added_degree = n_neig_feat if max_added_degree is None else max_added_degree
-    base_key = {"original": "adj", "pruned": "adj_opt", "independent": None}[feature_base]
-    adj_feat, opt_info_2 = construct_interaction_by_feat(
-        adata, n_neighbors=max_added_degree, feature_rep=feature_rep,
-        candidate_k=candidate_k, base_graph=base_key, block_size=block_size,
-    )
+    adj_feat, opt_info_2 = construct_interaction_by_feat(adata, n_neighbors=n_neig_feat)
     adata.obsp["adj_feat"] = adj_feat
-    adata.uns["sage_graph_config"] = {
-        "spatial_neighbors": n_neig_coord, "cut_threshold": cut_side_thr,
-        "min_degree": min_neighbor, "candidate_k": candidate_k,
-        "max_added_degree": max_added_degree, "feature_rep": feature_rep,
-        "feature_base": feature_base, "block_size": block_size,
-    }
     print(">>> adata.obsp['adj_feat'] generated!")
 
     if verbose:
