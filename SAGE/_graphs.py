@@ -93,3 +93,71 @@ def dense_weighted_edges(probabilities, block_size):
         weights[offset:end] = block[rows, columns]
         offset = end
     return edges, weights
+
+
+def detect_spatial_regime(coords, n_features):
+    """Classify spatial tissue geometry purely from coordinates and feature dimensionality.
+
+    - ``visium_hex``: regular hexagonal grid where 7th neighbor jumps to ring-2 (d7/d6 > 1.35).
+    - ``highres_whole``: dense/square high-resolution whole-transcriptome grid (n_features >= 1200).
+    - ``imaging_niche``: irregular single-cell targeted imaging panel (n_features < 1200).
+    """
+    coords = np.asarray(coords, dtype=np.float64)
+    n = len(coords)
+    k = min(8, n)
+    if k < 8:
+        return "visium_hex" if n_features >= 1200 else "imaging_niche"
+    dists, _ = NearestNeighbors(n_neighbors=k).fit(coords).kneighbors(coords)
+    ratio = float(np.median(dists[:, 7] / np.maximum(dists[:, 6], 1e-8)))
+    if ratio > 1.35:
+        return "visium_hex"
+    if n_features >= 1200:
+        return "highres_whole"
+    return "imaging_niche"
+
+
+def build_v2_graphs(adata, n_features, block_size=256):
+    """Build geometry-adaptive spatial and feature graphs for SAGE v2."""
+    import scipy.sparse as sp
+
+    if "spatial" in adata.obsm:
+        regime = detect_spatial_regime(adata.obsm["spatial"], n_features)
+    else:
+        regime = "visium_hex"
+
+    if regime in {"visium_hex", "highres_whole"}:
+        adj_coord = pairwise(adata, "adj_opt").tocsr(copy=True).astype(np.float32)
+        adj_feat = pairwise(adata, "adj_feat").tocsr(copy=True).astype(np.float32)
+        return adj_coord, adj_feat, regime
+
+    # Targeted single-cell imaging: multi-cell Gaussian-consensus niche graph + independent feature kNN
+    n = adata.n_obs
+    coords = np.asarray(adata.obsm["spatial"], dtype=np.float64)
+    k_eff = min(18, max(n - 1, 1))
+    dists, idx = NearestNeighbors(n_neighbors=k_eff + 1).fit(coords).kneighbors(coords)
+    nbr_idx, nbr_dist = idx[:, 1:], dists[:, 1:]
+    sigma = float(np.median(nbr_dist)) + 1e-8
+    w = np.exp(-0.5 * (nbr_dist / sigma) ** 2).ravel().astype(np.float32)
+    rows = np.repeat(np.arange(n), k_eff)
+    cols = nbr_idx.ravel()
+    try:
+        cf = pairwise(adata, "consensus_freq")
+        c_scores = np.asarray(cf[rows, cols]).ravel() if sp.issparse(cf) else cf[rows, cols]
+        w = w * (0.35 + 0.65 * np.asarray(c_scores, dtype=np.float32))
+    except KeyError:
+        pass
+    adj_coord = sp.csr_matrix((w, (rows, cols)), shape=(n, n))
+    adj_coord = adj_coord.maximum(adj_coord.T)
+
+    if "X_pca" in adata.obsm:
+        k_feat = min(15, max(n - 1, 1))
+        top_f = cosine_topk(adata.obsm["X_pca"], k_feat, block_size=block_size)
+        f_rows = np.repeat(np.arange(n), top_f.shape[1])
+        adj_feat = sp.csr_matrix(
+            (np.ones(len(f_rows), dtype=np.float32), (f_rows, top_f.ravel())), shape=(n, n)
+        )
+        adj_feat = adj_feat.maximum(adj_feat.T)
+    else:
+        adj_feat = pairwise(adata, "adj_feat").tocsr(copy=True).astype(np.float32)
+
+    return adj_coord, adj_feat, regime

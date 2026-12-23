@@ -16,8 +16,12 @@ import time
 import os
 import re
 
-def mclust_R(adata, data, num_cluster, modelNames="EEE", random_seed=_seeds.DEFAULT_SEED):
-    """Cluster with R Mclust using explicit rpy2 NumPy conversion."""
+def mclust_R(adata, data, num_cluster, modelNames="EEE", random_seed=_seeds.DEFAULT_SEED, *, seeds=None):
+    """Cluster with R Mclust using explicit rpy2 NumPy conversion.
+
+    When ``seeds`` is provided (e.g. ``(42, 7, 13)``), runs unsupervised multi-start
+    fitting and selects the initialization with the highest EM log-likelihood.
+    """
     try:
         from rpy2 import robjects
         from rpy2.robjects import numpy2ri
@@ -25,21 +29,49 @@ def mclust_R(adata, data, num_cluster, modelNames="EEE", random_seed=_seeds.DEFA
         raise RuntimeError("Mclust requires R, the R mclust package, and SAGE's mclust extra.") from error
     robjects.r.library("mclust")
     r_random_seed = robjects.r["set.seed"]
-    # Bind the matrix to a symbol for Mclust's input expression inspection.
     rmclust = robjects.r(
         "function(data, G, modelNames) mclust::Mclust(data, G = G, modelNames = modelNames)"
     )
     r_data = numpy2ri.converter.py2rpy(np.asarray(data))
-    r_random_seed(random_seed)
-    labels = np.asarray(rmclust(r_data, num_cluster, modelNames).rx2("classification"), dtype=int)
+
+    if seeds is None:
+        r_random_seed(random_seed)
+        labels = np.asarray(rmclust(r_data, num_cluster, modelNames).rx2("classification"), dtype=int)
+    else:
+        best_ll = -np.inf
+        labels = None
+        for seed in dict.fromkeys(int(s) for s in seeds):
+            try:
+                r_random_seed(seed)
+                fit = rmclust(r_data, num_cluster, modelNames)
+                ll = float(fit.rx2("loglik")[0])
+                cls = np.asarray(fit.rx2("classification"), dtype=int)
+                if np.isfinite(ll) and cls.shape == (adata.n_obs,) and ll > best_ll:
+                    best_ll = ll
+                    labels = cls
+            except Exception:
+                continue
+        if labels is None:
+            raise RuntimeError("No successful Mclust initialization across provided seeds.")
+
     adata.obs["mclust"] = pd.Categorical(labels)
     return adata
 
 
-def clustering(adata, data, method="mclust", n_clusters=7, radius=50, res=1, refinement=False):
+def clustering(
+    adata,
+    data,
+    method="mclust",
+    n_clusters=7,
+    radius=50,
+    res=1,
+    refinement=False,
+    *,
+    mclust_seeds=(42, 7, 13),
+):
     """Cluster an embedding and optionally refine labels with spatial majority voting."""
     if method == "mclust":
-        adata = mclust_R(adata, data=data, num_cluster=n_clusters)
+        adata = mclust_R(adata, data=data, num_cluster=n_clusters, seeds=mclust_seeds)
         adata.obs["domain"] = adata.obs["mclust"]
         print(f">>> Clustering completed using mclust with {n_clusters} clusters.")
         print(">>> adata.obs['domain'] & ['mclust'] generated!")

@@ -25,7 +25,7 @@ class CoreCorrectnessTests(TestCase):
         self.assertGreater(trainer.last_grad_norm.item(), 0.01)
 
     def test_dynamic_weights_honor_lamda_parameters(self):
-        trainer = SAGE.SAGE(example(), lamda1=3, lamda2=2)
+        trainer = SAGE.SAGE(example(), lamda1=3, lamda2=2, architecture="v1")
         weights = trainer.get_dynamic_weights(0, max_epoch=100)
         self.assertEqual(weights["recon"], 3.0)
         self.assertEqual(weights["att"], 2.0)
@@ -85,7 +85,7 @@ class CoreCorrectnessTests(TestCase):
             self.assertGreater(grad.norm().item(), 0)
 
     def test_cached_decoder_matches_gcn_output_and_gradients(self):
-        trainer = SAGE.SAGE(example())
+        trainer = SAGE.SAGE(example(), architecture="v1")
         model = SAGE.SAGE_model(trainer.dim_input, trainer.dim_hid, trainer.dim_output)
         features = trainer.features.detach().requires_grad_()
         args = (features, trainer.adj_edge_index, trainer.adj_feat_edge_index, trainer.adj_combine_index)

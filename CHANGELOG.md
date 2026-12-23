@@ -1,5 +1,17 @@
 # Changelog
 
+## 2.0.0.dev0
+
+- **SAGE v2.0 architecture (`architecture="v2"`, default)**:
+  - Add `DualBranchEncoder` combining a linear GCN path with a gated `ELU + LayerNorm` nonlinear residual branch and optional APPNP propagation, preserving Euclidean latent geometry for downstream GMM clustering.
+  - Replace positive-only dense/edge BCE with **Consensus-Debiased InfoNCE** (via SimCLR-style MLP `ProjectionHead` + symmetric cross-view alignment) guarded by the `pre_domain` collision rate (Herfindahl–Hirschman index) so false negatives in large or under-segmented domains are avoided.
+  - Add variance-normalized MSE reconstruction (`MSE / Var(X)`) with optional Scaled Cosine Error (`sce_loss`) and hidden-space `FastDecoder` propagation to keep reconstruction scale-invariant from 33-gene imaging panels to 3,000-gene whole-transcriptome ST.
+  - Add pure geometric spatial regime detection (`detect_spatial_regime` via `median(d7/d6)` and feature dimensionality) with Gaussian-consensus niche graphs (`build_v2_graphs`) for irregular targeted single-cell imaging ST.
+  - Keep full published-paper backward compatibility via `SAGE(..., architecture="v1")`.
+- Switch `consensus_clustering(..., consensus_mode="auto")` to use exact dense consensus for `<= 10,000` spots and automatically transition to sparse `"candidate"` mode on larger high-resolution tissues.
+- Add unsupervised multi-start maximum-likelihood Mclust initialization (`clustering(..., mclust_seeds=(42, 7, 13))`; pass `mclust_seeds=None` for legacy single-seed behavior).
+- Add v2 regression tests in `tests/test_v2.py` (31 passing tests total).
+
 ## 1.2.1
 
 - Consolidate the public API of `SAGE`, `consensus_clustering`, `optimize_graph_topology`, and `clustering` back to the clean published workflow by removing experimental ablation flags.

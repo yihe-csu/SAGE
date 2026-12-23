@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "SAGE"
-version = "1.2.1"
+version = "2.0.0.dev0"
 description = "Spatially aware gene selection and dual-view embedding fusion"
 requires-python = ">=3.10"
 license = {file = "LICENSE"}

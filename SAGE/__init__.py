@@ -7,7 +7,7 @@
 
 __author__ = "Yi He"
 __email__ = "heyi@stu.csust.edu.cn"
-__version__ = "1.2.1"
+__version__ = "2.0.0.dev0"
 
 from . import model, plot, preprocess, utils
 from .SAGE import SAGE

@@ -216,3 +216,220 @@ class SwAVLoss(nn.Module):
             F.kl_div(F.log_softmax(logits1, dim=1), targets2, reduction="batchmean")
             + F.kl_div(F.log_softmax(logits2, dim=1), targets1, reduction="batchmean")
         )
+
+
+# ============================ SAGE v2.0 Architecture ============================
+
+
+class DualBranchEncoder(nn.Module):
+    """Residual linear + nonlinear GCN encoder preserving Euclidean latent geometry.
+
+    The linear branch preserves whole-transcriptome marker amplitude for Gaussian clustering,
+    while the gated ELU+LayerNorm branch captures nonlinear interactions. Optional APPNP
+    propagation extends the spatial receptive field without over-parameterization.
+    """
+
+    def __init__(self, in_dim, hid_dim, out_dim, dropout=0.05, appnp_steps=0, appnp_alpha=0.2):
+        super().__init__()
+        self.appnp_steps = appnp_steps
+        self.appnp_alpha = appnp_alpha
+
+        self.gc_lin = GCNConv(in_dim, hid_dim)
+        self.fc_lin = nn.Linear(hid_dim, out_dim)
+
+        self.gc_nl = GCNConv(in_dim, hid_dim)
+        self.norm_nl = nn.LayerNorm(hid_dim)
+        self.fc_nl = nn.Linear(hid_dim, out_dim)
+        self.nl_scale = nn.Parameter(torch.tensor(0.20))
+        self.drop = nn.Dropout(dropout)
+
+    @staticmethod
+    def _propagate_cached(conv, x, normalized):
+        edges, weights = normalized
+        h = conv.propagate(edges, x=conv.lin(x), edge_weight=weights, size=None)
+        if conv.bias is not None:
+            h = h + conv.bias
+        return h
+
+    def forward(self, x, normalized):
+        z_lin = self.fc_lin(self._propagate_cached(self.gc_lin, x, normalized))
+        h_nl = F.elu(self.norm_nl(self._propagate_cached(self.gc_nl, x, normalized)))
+        z = z_lin + self.nl_scale * self.fc_nl(self.drop(h_nl))
+        if self.appnp_steps > 0:
+            edges, weights = normalized
+            z0 = z
+            for _ in range(self.appnp_steps):
+                z_prop = self.gc_lin.propagate(edges, x=z, edge_weight=weights, size=None)
+                z = (1.0 - self.appnp_alpha) * z0 + self.appnp_alpha * z_prop
+        return z
+
+
+class FastDecoder(nn.Module):
+    """Hidden-space graph propagation followed by linear gene projection."""
+
+    def __init__(self, in_dim, hid_dim, out_dim):
+        super().__init__()
+        self.fc1 = nn.Linear(in_dim, hid_dim)
+        self.gc1 = GCNConv(hid_dim, out_dim)
+
+    def forward(self, z, normalized):
+        edges, weights = normalized
+        h = self.gc1.propagate(edges, x=self.fc1(z), edge_weight=weights, size=None)
+        return F.linear(h, self.gc1.lin.weight, self.gc1.bias)
+
+
+class GatedFusion(nn.Module):
+    """Adaptive per-spot dual-view fusion."""
+
+    def __init__(self, dim):
+        super().__init__()
+        self.gate = nn.Sequential(nn.Linear(dim * 2, dim), nn.Tanh(), nn.Linear(dim, 2))
+
+    def forward(self, z1, z2):
+        alpha = F.softmax(self.gate(torch.cat((z1, z2), dim=-1)), dim=-1)
+        return alpha[:, 0:1] * z1 + alpha[:, 1:2] * z2, alpha
+
+
+class ProjectionHead(nn.Module):
+    """SimCLR-style MLP projection head isolating contrastive geometry from Euclidean z."""
+
+    def __init__(self, dim, proj_dim=32):
+        super().__init__()
+        self.net = nn.Sequential(nn.Linear(dim, dim), nn.ELU(), nn.Linear(dim, proj_dim))
+
+    def forward(self, z):
+        return F.normalize(self.net(z), dim=-1)
+
+
+def sce_loss(x_hat, x_true, gamma=2.0):
+    """Scaled Cosine Error (GraphMAE-style) for scale-invariant gene profile alignment."""
+    cos = F.cosine_similarity(x_hat, x_true, dim=-1, eps=1e-8)
+    return ((1.0 - cos).clamp_min(0.0) ** gamma).mean()
+
+
+def debiased_edge_infonce(
+    p,
+    edge_index,
+    *,
+    pre_domain=None,
+    consensus_freq=None,
+    cf_threshold=0.8,
+    num_neg=64,
+    tau=0.25,
+    max_edges=32768,
+):
+    """Consensus-Debiased Edge InfoNCE avoiding false-negative splitting of large domains."""
+    src, dst = edge_index
+    if src.numel() == 0:
+        return p.new_zeros(())
+    if src.numel() > max_edges:
+        perm = torch.randperm(src.numel(), device=p.device)[:max_edges]
+        src, dst = src[perm], dst[perm]
+    pos = (p[src] * p[dst]).sum(dim=-1, keepdim=True) / tau
+    neg_idx = torch.randint(0, p.size(0), (num_neg,), device=p.device)
+    neg = (p[src] @ p[neg_idx].T) / tau
+
+    mask = None
+    if consensus_freq is not None:
+        mask = consensus_freq[src][:, neg_idx] >= cf_threshold
+    elif pre_domain is not None:
+        mask = pre_domain[src].unsqueeze(1) == pre_domain[neg_idx].unsqueeze(0)
+
+    if mask is not None:
+        all_same = mask.all(dim=1, keepdim=True)
+        neg = neg.masked_fill(mask & (~all_same), -1e4)
+
+    logits = torch.cat((pos, neg), dim=1)
+    return F.cross_entropy(logits, torch.zeros(logits.size(0), dtype=torch.long, device=p.device))
+
+
+def debiased_cross_view_infonce(
+    p1,
+    p2,
+    *,
+    pre_domain=None,
+    consensus_freq=None,
+    cf_threshold=0.8,
+    batch_size=1024,
+    tau=0.25,
+):
+    """Consensus-Debiased symmetric cross-view InfoNCE aligning spatial & feature views."""
+    n = p1.size(0)
+    if n > batch_size:
+        idx = torch.randperm(n, device=p1.device)[:batch_size]
+        u, v = p1[idx], p2[idx]
+    else:
+        idx = None
+        u, v = p1, p2
+    b = u.size(0)
+    logits = (u @ v.T) / tau
+    eye = torch.eye(b, dtype=torch.bool, device=p1.device)
+
+    mask = None
+    if consensus_freq is not None:
+        cf_sub = consensus_freq[idx][:, idx] if idx is not None else consensus_freq
+        mask = (cf_sub >= cf_threshold) & (~eye)
+    elif pre_domain is not None:
+        d = pre_domain[idx] if idx is not None else pre_domain
+        mask = (d.unsqueeze(1) == d.unsqueeze(0)) & (~eye)
+
+    if mask is not None:
+        l1 = logits.masked_fill(mask, -1e4)
+        l2 = logits.T.masked_fill(mask.T, -1e4)
+    else:
+        l1, l2 = logits, logits.T
+    labels = torch.arange(b, device=p1.device)
+    return 0.5 * (F.cross_entropy(l1, labels) + F.cross_entropy(l2, labels))
+
+
+class SAGEv2Model(nn.Module):
+    """SAGE v2.0 dual-view residual contrastive autoencoder."""
+
+    def __init__(
+        self,
+        dim_in_features,
+        dim_hid_features=64,
+        dim_out_features=24,
+        dropout=0.05,
+        appnp_coord=0,
+        appnp_alpha=0.2,
+    ):
+        super().__init__()
+        self.dim_in_features = dim_in_features
+        self.dim_hid_features = dim_hid_features
+        self.dim_out_features = dim_out_features
+
+        self.encode_gcn_coord = DualBranchEncoder(
+            dim_in_features, dim_hid_features, dim_out_features,
+            dropout=dropout, appnp_steps=appnp_coord, appnp_alpha=appnp_alpha,
+        )
+        self.encode_gcn_feat = DualBranchEncoder(
+            dim_in_features, dim_hid_features, dim_out_features,
+            dropout=dropout, appnp_steps=0,
+        )
+        self.attentionlayer = GatedFusion(dim_out_features)
+        self.decode_gcn_coord = FastDecoder(dim_out_features, dim_hid_features, dim_in_features)
+        self.decode_gcn_feat = FastDecoder(dim_out_features, dim_hid_features, dim_in_features)
+        self.decode_gcn_att = FastDecoder(dim_out_features, dim_hid_features, dim_in_features)
+        self.proj_coord = ProjectionHead(dim_out_features, 32)
+        self.proj_feat = ProjectionHead(dim_out_features, 32)
+        self.proj_att = ProjectionHead(dim_out_features, 32)
+
+    def forward(self, features, normalized_graphs, *, reconstruct=True):
+        ng_c, ng_f, ng_comb = normalized_graphs
+        emb_latent_coord = self.encode_gcn_coord(features, ng_c)
+        emb_latent_feat = self.encode_gcn_feat(features, ng_f)
+        emb_latent_att, alpha = self.attentionlayer(emb_latent_coord, emb_latent_feat)
+        results = {
+            "emb_latent_att": emb_latent_att,
+            "emb_latent_coord": emb_latent_coord,
+            "emb_latent_feat": emb_latent_feat,
+            "alpha": alpha,
+        }
+        if reconstruct:
+            results.update(
+                emb_recon_coord=self.decode_gcn_coord(emb_latent_coord, ng_c),
+                emb_recon_feat=self.decode_gcn_feat(emb_latent_feat, ng_f),
+                emb_recon_att=self.decode_gcn_att(emb_latent_att, ng_comb),
+            )
+        return results

@@ -292,14 +292,14 @@ def consensus_clustering(
     refinement=True,
     *,
     random_seed=None,
-    consensus_mode="full",
+    consensus_mode="auto",
     consensus_k=15,
     block_size=256,
 ):
     """Run multi-resolution consensus clustering and store pre_domain and consensus_freq.
 
-    Note: ``dims`` limits the leading components passed to ``mclust``; ``leiden`` and
-    ``kmeans`` use ``adata.obsm[use_rep]`` directly for parity with the published workflow.
+    ``consensus_mode='auto'`` uses ``'full'`` for datasets with <= 10,000 spots and
+    switches to memory-bounded ``'candidate'`` mode on larger high-resolution tissues.
     """
     seed = _seeds.DEFAULT_SEED if random_seed is None else random_seed
     consensus_seed = _seeds.CONSENSUS_SEED if random_seed is None else random_seed
@@ -351,12 +351,13 @@ def consensus_clustering(
         columns=columns
     )
     
-    if block_size < 1 or consensus_mode not in {"full", "candidate"} or consensus_k < 1:
-        raise ValueError("Expected full or candidate consensus and positive neighbor/block size.")
-    print(">>> Computing consensus matrix...")
+    if block_size < 1 or consensus_mode not in {"auto", "full", "candidate"} or consensus_k < 1:
+        raise ValueError("Expected auto, full, or candidate consensus and positive neighbor/block size.")
+    effective_mode = ("full" if adata.n_obs <= 10000 else "candidate") if consensus_mode == "auto" else consensus_mode
+    print(f">>> Computing consensus matrix (mode={effective_mode})...")
     labels = np.asarray(cluster_labels)
     n_runs, n = labels.shape
-    if consensus_mode == "full":
+    if effective_mode == "full":
         # Accumulate one row block at a time and allocate only the final dense matrix.
         pairwise_probabilities = np.empty((n, n), dtype=np.float64)
         count_dtype = np.min_scalar_type(n_runs)

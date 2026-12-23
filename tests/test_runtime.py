@@ -53,7 +53,7 @@ class RuntimeTests(unittest.TestCase):
         ).tocsr()
         g.sort_indices()
         a.obsm["adj_opt"] = g
-        model = SAGE.SAGE(a)
+        model = SAGE.SAGE(a, architecture="v1")
         for graph, edges in [
             (g, model.adj_edge_index),
             (a.obsm["adj_feat"], model.adj_feat_edge_index),
@@ -67,7 +67,7 @@ class RuntimeTests(unittest.TestCase):
         a.obsm["adj_opt"] = sp.csr_matrix(
             ([2.0, -1.0, 3.0, 4.0], ([0, 0, 1, 2], [0, 1, 0, 1])), shape=(24, 24)
         )
-        trainer = SAGE.SAGE(a)
+        trainer = SAGE.SAGE(a, architecture="v1")
         net = SAGE.SAGE_model(trainer.dim_input, trainer.dim_hid, trainer.dim_output)
         for dense_adj, edges in (
             (trainer.adj, trainer._coord_loss_edges),
@@ -84,7 +84,7 @@ class RuntimeTests(unittest.TestCase):
         torch.testing.assert_close(torch.autograd.grad(sparse, z)[0], torch.autograd.grad(dense, z)[0])
 
     def test_single_eval(self):
-        m = SAGE.SAGE(example(), epochs=1)
+        m = SAGE.SAGE(example(), epochs=1, architecture="v1")
         m.model = SAGE.SAGE_model(m.dim_input, m.dim_hid, m.dim_output)
         with patch.object(m.model, "forward", wraps=m.model.forward) as forward:
             out = m.train()
@@ -149,32 +149,47 @@ class RuntimeTests(unittest.TestCase):
         calls = []
         r = MagicMock()
         r.__getitem__.return_value = calls.append
-        labels = np.tile([1, 2], a.n_obs // 2)
-        r.return_value = lambda data, clusters, model_name: SimpleNamespace(
-            rx2={"classification": labels}.__getitem__
-        )
+        labels_a = np.tile([1, 2], a.n_obs // 2)
+        labels_b = np.tile([2, 1], a.n_obs // 2)
+        fits = [
+            {"classification": labels_a, "loglik": [-20.0]},
+            {"classification": labels_b, "loglik": [-5.0]},
+            {"classification": labels_a, "loglik": [-12.0]},
+        ]
+        fit_iter = iter(fits)
+        r.return_value = lambda data, clusters, model_name: SimpleNamespace(rx2=next(fit_iter).__getitem__)
         numpy2ri = SimpleNamespace(converter=SimpleNamespace(py2rpy=np.asarray))
         robjects = SimpleNamespace(r=r, numpy2ri=numpy2ri)
         modules = {"rpy2": SimpleNamespace(robjects=robjects), "rpy2.robjects": robjects}
         with patch.dict("sys.modules", modules):
-            with patch("SAGE.utils.refine_label", return_value=list(map(str, labels))) as refine:
+            with patch("SAGE.utils.refine_label", return_value=list(map(str, labels_b))) as refine:
                 SAGE.clustering(a, a.obsm["X_pca"], n_clusters=2, refinement=True)
                 refine.assert_called_once()
+            self.assertEqual(calls, [42, 7, 13])
+            np.testing.assert_array_equal(a.obs["domain_raw"].to_numpy(), labels_b)
+
+            calls.clear()
+            r.return_value = lambda data, clusters, model_name: SimpleNamespace(
+                rx2={"classification": labels_a, "loglik": [-10.0]}.__getitem__
+            )
+            SAGE.clustering(a, a.obsm["X_pca"], n_clusters=2, refinement=False, mclust_seeds=None)
             self.assertEqual(calls, [42])
-            np.testing.assert_array_equal(a.obs["domain_raw"].to_numpy(), labels)
+            np.testing.assert_array_equal(a.obs["domain"].to_numpy(), labels_a)
 
     def test_checkpoint_on_fresh_instance(self):
         a = example()
-        trained = SAGE.SAGE(a)
-        trained.model = SAGE.SAGE_model(trained.dim_input, trained.dim_hid, trained.dim_output)
-        buf = BytesIO()
-        trained.save_model(buf)
-        buf.seek(0)
-        restored = SAGE.SAGE(a)
-        restored.load_model(buf)
-        self.assertFalse(restored.model.training)
-        for name, value in trained.model.state_dict().items():
-            self.assertTrue(torch.equal(value, restored.model.state_dict()[name]))
+        for arch in ("v1", "v2"):
+            with self.subTest(architecture=arch):
+                trained = SAGE.SAGE(a, architecture=arch)
+                trained.model = trained._new_model()
+                buf = BytesIO()
+                trained.save_model(buf)
+                buf.seek(0)
+                restored = SAGE.SAGE(a, architecture=arch)
+                restored.load_model(buf)
+                self.assertFalse(restored.model.training)
+                for name, value in trained.model.state_dict().items():
+                    self.assertTrue(torch.equal(value, restored.model.state_dict()[name]))
 
 
 if __name__ == "__main__":
