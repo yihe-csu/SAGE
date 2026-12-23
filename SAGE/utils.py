@@ -1,4 +1,5 @@
 from . import _seeds
+from ._gmm import fit_eee_gmm, select_k_eee_gmm
 from ._graphs import spatial_neighbors
 import numpy as np
 import pandas as pd
@@ -61,16 +62,41 @@ def mclust_R(adata, data, num_cluster, modelNames="EEE", random_seed=_seeds.DEFA
 def clustering(
     adata,
     data,
-    method="mclust",
+    method="gmm",
     n_clusters=7,
     radius=50,
     res=1,
     refinement=False,
     *,
     mclust_seeds=(42, 7, 13),
+    k_range=(3, 12),
+    batch_key=None,
 ):
-    """Cluster an embedding and optionally refine labels with spatial majority voting."""
-    if method == "mclust":
+    """Cluster an embedding and optionally refine labels with spatial majority voting.
+
+    ``method="gmm"`` (default) fits a pure-Python exact EEE (tied full-covariance)
+    Gaussian Mixture Model without requiring R or ``rpy2``, supports ``n_clusters="auto"``
+    via BIC over ``k_range``, and stores posterior probabilities (``adata.obsm['domain_prob']``)
+    and normalized boundary uncertainty (``adata.obs['domain_uncertainty']``).
+    ``method="mclust"`` runs the legacy R Mclust backend.
+    """
+    if method == "gmm":
+        if n_clusters == "auto":
+            fit = select_k_eee_gmm(data, k_range=k_range, seeds=mclust_seeds)
+            k_used = fit["selected_k"]
+            adata.uns["sage_gmm_bic_curve"] = fit["bic_curve"]
+        else:
+            k_used = int(n_clusters)
+            fit = fit_eee_gmm(data, k_used, seeds=mclust_seeds)
+        adata.obs["gmm"] = pd.Categorical(fit["labels"])
+        adata.obs["domain"] = adata.obs["gmm"]
+        adata.obsm["domain_prob"] = fit["probs"]
+        adata.obs["domain_uncertainty"] = fit["uncertainty"]
+        adata.uns["sage_gmm_bic"] = fit["bic"]
+        print(f">>> Clustering completed using pure-Python EEE-GMM with {k_used} clusters (BIC={fit['bic']:.1f}).")
+        print(">>> adata.obs['domain'], ['gmm'], ['domain_uncertainty'] & adata.obsm['domain_prob'] generated!")
+
+    elif method == "mclust":
         adata = mclust_R(adata, data=data, num_cluster=n_clusters, seeds=mclust_seeds)
         adata.obs["domain"] = adata.obs["mclust"]
         print(f">>> Clustering completed using mclust with {n_clusters} clusters.")
@@ -103,24 +129,29 @@ def clustering(
 
     if refinement:
         adata.obs["domain_raw"] = adata.obs["domain"].copy()
-        adata.obs["domain_refined"] = refine_label(adata, radius, key="domain")
+        adata.obs["domain_refined"] = refine_label(adata, radius, key="domain", batch_key=batch_key)
         adata.obs["domain"] = adata.obs["domain_refined"]
 
     return adata
 
 
-def refine_label(adata, radius=50, key="label"):
-    """Predict each label by voting among up to radius spatial neighbors."""
+def refine_label(adata, radius=50, key="label", *, batch_key=None):
+    """Predict each label by voting among up to radius spatial neighbors (per slice if batch_key is set)."""
     if radius < 0:
         raise ValueError("radius must be nonnegative.")
     labels = adata.obs[key].astype(str).to_numpy()
-    neighbors = spatial_neighbors(adata.obsm["spatial"], radius)
+    batch_ids = adata.obs[batch_key].to_numpy() if (batch_key is not None and batch_key in adata.obs) else None
+    neighbors = spatial_neighbors(adata.obsm["spatial"], radius, batch_ids=batch_ids)
     if neighbors.shape[1] == 0:
         return labels.tolist()
     result = []
-    for indices in neighbors:
+    for i, indices in enumerate(neighbors):
+        valid = indices[indices >= 0]
+        if valid.size == 0:
+            result.append(labels[i])
+            continue
         # Ties retain the label of the closest neighbor among the tied labels.
-        votes = labels[indices].tolist()
+        votes = labels[valid].tolist()
         counts = {}
         for label in votes:
             counts[label] = counts.get(label, 0) + 1
@@ -128,7 +159,114 @@ def refine_label(adata, radius=50, key="label"):
     return result
 
 
-def perform_nmf(adata, n_topics=20, random_state=_seeds.DEFAULT_SEED, max_iter=500):
+def _gpu_nmf_mu(X, n_topics, max_iter, random_state, device, tol=1e-4):
+    """PyTorch CUDA NNDSVDA-initialized multiplicative-update NMF.
+
+    Uses full GPU dense matmul for typical tissues (<= 1.5 GB dense float32) and
+    automatically switches to memory-bounded GPU row-streaming for ultra-large sparse
+    tissues (100k-500k+ cells) so peak VRAM stays below 1 GB.
+    """
+    import torch
+    from sklearn.utils.extmath import randomized_svd
+
+    dev = torch.device(device)
+    n_obs, n_vars = X.shape
+    streaming = sp.issparse(X) and (n_obs * n_vars * 4 > 1_500_000_000)
+
+    if streaming:
+        X_csr = X.tocsr().astype(np.float32, copy=False)
+        x_norm2 = float(np.sum(X_csr.data.astype(np.float64) ** 2))
+        avg_val = max(float(X_csr.data.sum()) / max(n_obs * n_vars, 1), 1e-6)
+        chunk_rows = max(1024, min(16384, 200_000_000 // max(n_vars * 4, 1)))
+
+        if min(n_obs, n_vars) > n_topics:
+            U_np, S_np, Vt_np = randomized_svd(
+                X_csr, n_components=n_topics, n_iter=4, random_state=int(random_state)
+            )
+            U = torch.as_tensor(U_np, dtype=torch.float32, device=dev)
+            S = torch.as_tensor(S_np, dtype=torch.float32, device=dev)
+            V = torch.as_tensor(Vt_np.T, dtype=torch.float32, device=dev)
+        else:
+            U = S = V = None
+        X_t = None
+    else:
+        X_dense = X.toarray() if sp.issparse(X) else np.asarray(X)
+        X_t = torch.as_tensor(X_dense, dtype=torch.float32, device=dev)
+        x_norm2 = float((X_t * X_t).sum().item())
+        avg_val = max(float(X_t.mean().item()), 1e-6)
+        torch.manual_seed(int(random_state))
+        q = min(n_topics + 10, min(n_obs, n_vars) - 1)
+        if q >= n_topics:
+            U, S, V = torch.svd_lowrank(X_t, q=q, niter=4)
+            U, S, V = U[:, :n_topics], S[:n_topics], V[:, :n_topics]
+        else:
+            U = S = V = None
+
+    torch.manual_seed(int(random_state))
+    if U is not None:
+        W = torch.zeros((n_obs, n_topics), dtype=torch.float32, device=dev)
+        H = torch.zeros((n_topics, n_vars), dtype=torch.float32, device=dev)
+        W[:, 0] = torch.sqrt(S[0].clamp_min(0.0)) * U[:, 0].abs()
+        H[0, :] = torch.sqrt(S[0].clamp_min(0.0)) * V[:, 0].abs()
+        for j in range(1, n_topics):
+            u, v = U[:, j], V[:, j]
+            up, un = u.clamp_min(0.0), (-u).clamp_min(0.0)
+            vp, vn = v.clamp_min(0.0), (-v).clamp_min(0.0)
+            mp = up.norm() * vp.norm()
+            mn = un.norm() * vn.norm()
+            if mp >= mn and mp > 1e-12:
+                W[:, j] = torch.sqrt(S[j].clamp_min(0.0) * mp) * (up / up.norm().clamp_min(1e-12))
+                H[j, :] = torch.sqrt(S[j].clamp_min(0.0) * mp) * (vp / vp.norm().clamp_min(1e-12))
+            elif mn > 1e-12:
+                W[:, j] = torch.sqrt(S[j].clamp_min(0.0) * mn) * (un / un.norm().clamp_min(1e-12))
+                H[j, :] = torch.sqrt(S[j].clamp_min(0.0) * mn) * (vn / vn.norm().clamp_min(1e-12))
+        eps_init = avg_val / 100.0
+        W = torch.where(W == 0, torch.full_like(W, eps_init), W)
+        H = torch.where(H == 0, torch.full_like(H, eps_init), H)
+        del U, S, V
+    else:
+        W = torch.rand((n_obs, n_topics), dtype=torch.float32, device=dev).clamp_min(1e-4)
+        H = torch.rand((n_topics, n_vars), dtype=torch.float32, device=dev).clamp_min(1e-4)
+
+    eps = 1e-9
+    prev_err = None
+    n_iters = min(max_iter, 300 if not streaming else 120)
+    for it in range(1, n_iters + 1):
+        if streaming:
+            WtX = torch.zeros((n_topics, n_vars), dtype=torch.float32, device=dev)
+            for start in range(0, n_obs, chunk_rows):
+                stop = min(start + chunk_rows, n_obs)
+                xb = torch.as_tensor(X_csr[start:stop].toarray(), dtype=torch.float32, device=dev)
+                WtX.addmm_(W[start:stop].T, xb)
+            H.mul_(WtX / ((W.T @ W) @ H + eps))
+
+            HHt = H @ H.T
+            HT = H.T
+            for start in range(0, n_obs, chunk_rows):
+                stop = min(start + chunk_rows, n_obs)
+                xb = torch.as_tensor(X_csr[start:stop].toarray(), dtype=torch.float32, device=dev)
+                W[start:stop].mul_((xb @ HT) / (W[start:stop] @ HHt + eps))
+        else:
+            WtX = W.T @ X_t
+            H.mul_(WtX / ((W.T @ W) @ H + eps))
+            W.mul_((X_t @ H.T) / (W @ (H @ H.T) + eps))
+        if it % 25 == 0:
+            if streaming:
+                cross = (H * WtX).sum()
+            else:
+                cross = (H * (W.T @ X_t)).sum()
+            err = float(torch.clamp(x_norm2 - 2.0 * cross + ((W.T @ W) * (H @ H.T)).sum(), min=0.0).sqrt().item())
+            if prev_err is not None and abs(prev_err - err) / max(prev_err, 1e-8) < tol:
+                break
+            prev_err = err
+    W_np = W.detach().cpu().numpy()
+    H_np = H.detach().cpu().numpy()
+    del X_t, W, H
+    torch.cuda.empty_cache()
+    return W_np, H_np
+
+
+def perform_nmf(adata, n_topics=20, random_state=_seeds.DEFAULT_SEED, max_iter=500, *, device="auto"):
 
     # Start timing
     start_time = time.time()
@@ -145,17 +283,34 @@ def perform_nmf(adata, n_topics=20, random_state=_seeds.DEFAULT_SEED, max_iter=5
     if not np.isfinite(values).all() or (values < 0).any():
         raise ValueError("NMF requires finite, nonnegative expression.")
 
-    # Dense float32 is ~3x faster in scikit-learn NMF for typical ST matrices; keep sparse for huge datasets.
-    if sp.issparse(X) and X.shape[0] * X.shape[1] <= 100_000_000:
-        X = X.toarray().astype(np.float32, copy=False)
-    
-    # Define NMF model
-    nmf_model = NMF(n_components=n_topics, init='nndsvd', random_state=random_state, max_iter=max_iter)
-    
-    # Perform matrix factorization
-    W_nmf = nmf_model.fit_transform(X)  # Spot × Topic matrix
-    H_nmf = nmf_model.components_       # Topic × Gene matrix
-    
+    use_gpu = False
+    gpu_dev = None
+    if device is not None and str(device) != "cpu":
+        try:
+            import torch
+
+            if str(device) == "auto":
+                if torch.cuda.is_available() and X.shape[0] * X.shape[1] >= 500_000:
+                    use_gpu = True
+                    gpu_dev = "cuda:0"
+            elif str(device).startswith("cuda") and torch.cuda.is_available():
+                use_gpu = True
+                gpu_dev = str(device)
+        except ImportError:
+            use_gpu = False
+
+    if use_gpu:
+        W_nmf, H_nmf = _gpu_nmf_mu(X, n_topics=n_topics, max_iter=max_iter, random_state=random_state, device=gpu_dev)
+        backend = f"GPU ({gpu_dev})"
+    else:
+        # Dense float32 is ~3x faster in scikit-learn NMF for typical ST matrices; keep sparse for huge datasets.
+        if sp.issparse(X) and X.shape[0] * X.shape[1] <= 100_000_000:
+            X = X.toarray().astype(np.float32, copy=False)
+        nmf_model = NMF(n_components=n_topics, init='nndsvd', random_state=random_state, max_iter=max_iter)
+        W_nmf = nmf_model.fit_transform(X)  # Spot × Topic matrix
+        H_nmf = nmf_model.components_       # Topic × Gene matrix
+        backend = "CPU"
+
     # Save the results into AnnData object
     adata.obsm["W_nmf"] = W_nmf  # Each spot's topic weights
     adata.varm["H_nmf"] = H_nmf.T  # Each gene's topic contributions
@@ -167,8 +322,8 @@ def perform_nmf(adata, n_topics=20, random_state=_seeds.DEFAULT_SEED, max_iter=5
     # End timing
     end_time = time.time()
 
-    print(f">>> NMF completed. {n_topics} topics identified. Time taken: {end_time - start_time:.2f} seconds")
-    
+    print(f">>> NMF completed ({backend}). {n_topics} topics identified. Time taken: {end_time - start_time:.2f} seconds")
+
     return adata
 
 def calculate_MRI_for_topics(adata):

@@ -21,13 +21,17 @@ from sklearn.metrics.pairwise import cosine_similarity
 import igraph as ig
 import leidenalg
 
-def construct_interaction_KNN(adata, n_neighbors=7):
+def construct_interaction_KNN(adata, n_neighbors=7, *, batch_key=None):
     if n_neighbors < 1:
         raise ValueError("n_neighbors must be positive.")
-    indices = spatial_neighbors(adata.obsm["spatial"], n_neighbors)
+    batch_ids = adata.obs[batch_key].to_numpy() if (batch_key is not None and batch_key in adata.obs) else None
+    indices = spatial_neighbors(adata.obsm["spatial"], n_neighbors, batch_ids=batch_ids)
     n, k = indices.shape
     rows = np.repeat(np.arange(n), k)
-    directed = sp.csr_matrix((np.ones(len(rows)), (rows, indices.ravel())), shape=(n, n))
+    cols = indices.ravel()
+    valid = cols >= 0
+    rows, cols = rows[valid], cols[valid]
+    directed = sp.csr_matrix((np.ones(len(rows)), (rows, cols)), shape=(n, n))
     adata.obsp["adj"] = directed.maximum(directed.T)
 
 
@@ -154,7 +158,7 @@ def pre_cluster(adata, method="mclust", n_clusters=7, res=1, dims=25, radius=20,
     print(f">>> Clustering labels stored in `adata.obs['pre_domain'] and ['{method}']`.")
     return adata
 
-def topics_selection(adata, n_topics=10, *, moran_threshold=0.2, rf_drop_fraction=0.1):
+def topics_selection(adata, n_topics=10, *, moran_threshold=0.2, rf_drop_fraction=0.1, device="auto"):
 
     if adata.n_obs < 3:
         raise ValueError("Moran's I topic selection requires at least three observations.")
@@ -178,7 +182,7 @@ def topics_selection(adata, n_topics=10, *, moran_threshold=0.2, rf_drop_fractio
         print(f">>> Gene Moran's I calculated in {time.perf_counter() - start_time:.2f} seconds.")
 
     print(">>> Step1: Starting NMF calculation...")
-    adata = utils.perform_nmf(adata, n_topics=n_topics, random_state=_seeds.DEFAULT_SEED, max_iter=500)
+    adata = utils.perform_nmf(adata, n_topics=n_topics, random_state=_seeds.DEFAULT_SEED, max_iter=500, device=device)
 
     print(">>> Step2: Filtering based on Topics Moran's I values...")
     adata, topic_mri_list = utils.calculate_MRI_for_topics(adata)
@@ -230,6 +234,8 @@ def get_feature(adata):
 
     if scipy.sparse.issparse(feat):
         feat = feat.toarray()  # Convert to dense only if needed
+    if feat.shape[0] * feat.shape[1] > 20_000_000:
+        feat = np.asarray(feat, dtype=np.float32)
 
     adata.obsm['feat'] = feat
 
@@ -295,6 +301,7 @@ def consensus_clustering(
     consensus_mode="auto",
     consensus_k=15,
     block_size=256,
+    batch_key=None,
 ):
     """Run multi-resolution consensus clustering and store pre_domain and consensus_freq.
 
@@ -330,11 +337,15 @@ def consensus_clustering(
             kmeans = KMeans(n_clusters=int(param), random_state=consensus_seed, n_init=10)
             labels = kmeans.fit_predict(adata.obsm[use_rep])
         
+        elif method == 'gmm':
+            fit = utils.fit_eee_gmm(adata.obsm[use_rep][:, :dims], int(param), seeds=(seed,))
+            labels = fit["labels"]
+
         elif method == 'mclust': 
             mclust_R(adata, data=adata.obsm[use_rep][:, :dims], num_cluster=int(param), random_seed=seed)
             labels = adata.obs['mclust'].to_numpy(dtype=int, copy=True)
         else:
-            raise ValueError("Method must be 'leiden', 'kmeans', or 'mclust'.")
+            raise ValueError("Method must be 'leiden', 'kmeans', 'gmm', or 'mclust'.")
 
         cluster_labels.append(labels)
         param_list.append(param)
@@ -370,11 +381,14 @@ def consensus_clustering(
         np.fill_diagonal(pairwise_probabilities, 0)
         edges, weights = dense_weighted_edges(pairwise_probabilities, block_size)
     else:
-        spatial = spatial_neighbors(adata.obsm["spatial"], consensus_k)
+        batch_ids = adata.obs[batch_key].to_numpy() if (batch_key is not None and batch_key in adata.obs) else None
+        spatial = spatial_neighbors(adata.obsm["spatial"], consensus_k, batch_ids=batch_ids)
         transcriptomic = cosine_topk(adata.obsm[use_rep], consensus_k, block_size)
         neighbors = np.concatenate((spatial, transcriptomic), axis=1)
         source = np.repeat(np.arange(n), neighbors.shape[1])
         target = neighbors.ravel()
+        valid = target >= 0
+        source, target = source[valid], target[valid]
         mask = sp.csr_matrix((np.ones(len(source), dtype=bool), (source, target)), shape=(n, n))
         rows, cols = mask.maximum(mask.T).nonzero()
         weights = np.zeros(len(rows), dtype=np.float64)
@@ -398,7 +412,7 @@ def consensus_clustering(
     con_domain = np.array(partition.membership)
     adata.obs["pre_domain"] = con_domain
     if refinement:
-        new_type = refine_label(adata, radius, key='pre_domain')
+        new_type = refine_label(adata, radius, key='pre_domain', batch_key=batch_key)
         adata.obs['pre_domain'] = new_type
     clusters_df[f'{method}_con'] = con_domain
 
@@ -474,11 +488,13 @@ def optimize_graph_topology(
     n_neig_feat=20,
     verbose=False,
     use_rep=None,
+    *,
+    batch_key=None,
 ):
     if verbose and (use_rep is None or use_rep not in adata.obs):
         raise ValueError("verbose diagnostics require an existing ground-truth column in use_rep.")
     # ----- Step 1: Construct initial coord-based graph -----
-    construct_interaction_KNN(adata, n_neighbors=n_neig_coord)
+    construct_interaction_KNN(adata, n_neighbors=n_neig_coord, batch_key=batch_key)
 
     adj_opt, opt_info_1, cut_spots = optimize_cut_adj_matrix(
         adata,

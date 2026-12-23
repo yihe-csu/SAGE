@@ -901,3 +901,327 @@ def plot_neighbors_cut(
     if show:
         plt.show()
     return axes
+
+
+# ============================ SAGE v2.0 Phase 3 Publication Plots ============================
+
+_SAGE_PALETTE = [
+    "#1f77b4", "#ff7f0e", "#2ca02c", "#d62728", "#9467bd",
+    "#8c564b", "#e377c2", "#7f7f7f", "#bcbd22", "#17becf",
+    "#aec7e8", "#ffbb78", "#98df8a", "#ff9896", "#c5b0d5",
+    "#c49c94", "#f7b6d2", "#c7c7c7", "#dbdb8d", "#9edae5",
+]
+
+
+def _auto_spot_size(n_obs):
+    if n_obs <= 1000:
+        return 28.0
+    if n_obs <= 5000:
+        return 12.0
+    if n_obs <= 20000:
+        return 4.5
+    return 1.5
+
+
+@plt.rc_context({"font.sans-serif": ["Arial", "DejaVu Sans"], "axes.spines.top": False, "axes.spines.right": False})
+def plot_domain_uncertainty(
+    adata,
+    *,
+    domain_key="domain",
+    uncertainty_key="domain_uncertainty",
+    batch_key=None,
+    slice_name=None,
+    spot_size=None,
+    invert_y=True,
+    figsize=None,
+    save_path=None,
+    show=False,
+):
+    """Render a publication-ready multi-panel spatial diagnostics figure.
+
+    Panels: (a) Spatial domains, (b) Posterior boundary uncertainty (``domain_uncertainty``),
+    and (c) SAGE v2 spatial-vs-feature fusion gate weight (``alpha[:, 0]``) when available.
+    """
+    if "spatial" not in adata.obsm:
+        raise ValueError("plot_domain_uncertainty requires adata.obsm['spatial'].")
+    if domain_key not in adata.obs:
+        raise ValueError(f"Missing {domain_key!r} in adata.obs.")
+
+    mask = np.ones(adata.n_obs, dtype=bool)
+    title_prefix = ""
+    if batch_key is not None and batch_key in adata.obs:
+        batches = adata.obs[batch_key].astype(str).to_numpy()
+        target = str(slice_name) if slice_name is not None else sorted(np.unique(batches))[0]
+        mask = batches == target
+        if not mask.any():
+            raise ValueError(f"Slice {target!r} not found in adata.obs[{batch_key!r}].")
+        title_prefix = f"{target} — "
+
+    coords = np.asarray(adata.obsm["spatial"][mask], dtype=np.float64)
+    domains = adata.obs[domain_key].astype(str).to_numpy()[mask]
+    uniq_doms = sorted(np.unique(domains), key=lambda x: (len(x), x))
+    s = _auto_spot_size(int(mask.sum())) if spot_size is None else float(spot_size)
+
+    has_unc = uncertainty_key in adata.obs
+    has_alpha = "alpha" in adata.obsm and np.asarray(adata.obsm["alpha"]).shape[1] >= 2
+    n_panels = 1 + int(has_unc) + int(has_alpha)
+    fig, axes = plt.subplots(1, n_panels, figsize=figsize or (4.6 * n_panels, 4.2))
+    if n_panels == 1:
+        axes = [axes]
+
+    # Panel A: Spatial domains
+    ax = axes[0]
+    for i, dom in enumerate(uniq_doms):
+        dm = domains == dom
+        color = _SAGE_PALETTE[i % len(_SAGE_PALETTE)]
+        ax.scatter(coords[dm, 0], coords[dm, 1], s=s, c=color, label=dom, linewidths=0, rasterized=True)
+    ax.set_title(f"{title_prefix}Spatial Domains", fontsize=10, fontweight="bold")
+    ax.set_aspect("equal")
+    if invert_y:
+        ax.invert_yaxis()
+    ax.axis("off")
+    ax.legend(
+        loc="center left",
+        bbox_to_anchor=(1.0, 0.5),
+        frameon=False,
+        fontsize=7,
+        markerscale=max(1.2, 5.0 / max(np.sqrt(s), 1.0)),
+        ncol=1 if len(uniq_doms) <= 10 else 2,
+    )
+
+    panel_idx = 1
+    if has_unc:
+        ax_u = axes[panel_idx]
+        unc = np.asarray(adata.obs[uncertainty_key], dtype=np.float32)[mask]
+        sc_u = ax_u.scatter(
+            coords[:, 0], coords[:, 1], c=unc, cmap="magma", vmin=0.0, vmax=max(float(np.quantile(unc, 0.99)), 0.1),
+            s=s, linewidths=0, rasterized=True,
+        )
+        ax_u.set_title(f"{title_prefix}Boundary Uncertainty", fontsize=10, fontweight="bold")
+        ax_u.set_aspect("equal")
+        if invert_y:
+            ax_u.invert_yaxis()
+        ax_u.axis("off")
+        cbar = fig.colorbar(sc_u, ax=ax_u, fraction=0.046, pad=0.03)
+        cbar.ax.tick_params(labelsize=7)
+        panel_idx += 1
+
+    if has_alpha:
+        ax_a = axes[panel_idx]
+        alpha_sp = np.asarray(adata.obsm["alpha"], dtype=np.float32)[mask, 0]
+        sc_a = ax_a.scatter(
+            coords[:, 0], coords[:, 1], c=alpha_sp, cmap="coolwarm", vmin=0.0, vmax=1.0,
+            s=s, linewidths=0, rasterized=True,
+        )
+        ax_a.set_title(f"{title_prefix}Spatial Gate Weight ($\\alpha_{{coord}}$)", fontsize=10, fontweight="bold")
+        ax_a.set_aspect("equal")
+        if invert_y:
+            ax_a.invert_yaxis()
+        ax_a.axis("off")
+        cbar = fig.colorbar(sc_a, ax=ax_a, fraction=0.046, pad=0.03)
+        cbar.ax.tick_params(labelsize=7)
+
+    fig.tight_layout()
+    if save_path is not None:
+        parent = os.path.dirname(str(save_path))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        fig.savefig(save_path, dpi=300, bbox_inches="tight")
+        if not show:
+            plt.close(fig)
+    elif show:
+        plt.show()
+    return fig, axes
+
+
+@plt.rc_context({"font.sans-serif": ["Arial", "DejaVu Sans"]})
+def plot_neighborhood_enrichment(
+    adata_or_result,
+    *,
+    store_key="sage_neighborhood_enrichment",
+    cmap="RdBu_r",
+    vmin=-15.0,
+    vmax=15.0,
+    annotate=True,
+    figsize=(5.5, 4.8),
+    save_path=None,
+    show=False,
+):
+    """Plot a diverging heatmap of spatial domain-domain neighborhood enrichment z-scores."""
+    import pandas as pd
+
+    if isinstance(adata_or_result, dict) and "zscore" in adata_or_result:
+        z_df = adata_or_result["zscore"]
+    elif hasattr(adata_or_result, "uns") and store_key in adata_or_result.uns:
+        raw = adata_or_result.uns[store_key]
+        z_df = pd.DataFrame(raw["zscore"], index=raw["domains"], columns=raw["domains"])
+    else:
+        raise ValueError("Provide a neighborhood enrichment dict or AnnData with spatial_neighborhood_enrichment run.")
+
+    fig, ax = plt.subplots(figsize=figsize)
+    mat = z_df.to_numpy(dtype=np.float64)
+    im = ax.imshow(mat, cmap=cmap, vmin=vmin, vmax=vmax, aspect="equal")
+    labels = list(z_df.index)
+    ax.set_xticks(np.arange(len(labels)))
+    ax.set_yticks(np.arange(len(labels)))
+    ax.set_xticklabels(labels, rotation=45, ha="right", fontsize=8)
+    ax.set_yticklabels(labels, fontsize=8)
+    ax.set_title("Spatial Neighborhood Enrichment (z-score)", fontsize=10, fontweight="bold")
+    if annotate and len(labels) <= 15:
+        for i in range(len(labels)):
+            for j in range(len(labels)):
+                val = mat[i, j]
+                txt_color = "white" if abs(val) > 0.55 * max(abs(vmin), abs(vmax)) else "#222222"
+                ax.text(j, i, f"{val:.1f}", ha="center", va="center", color=txt_color, fontsize=7)
+    cbar = fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
+    cbar.set_label("Permutation z-score", fontsize=8)
+    cbar.ax.tick_params(labelsize=7)
+    fig.tight_layout()
+    if save_path is not None:
+        parent = os.path.dirname(str(save_path))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        fig.savefig(save_path, dpi=300, bbox_inches="tight")
+        if not show:
+            plt.close(fig)
+    elif show:
+        plt.show()
+    return fig, ax
+
+
+@plt.rc_context({"font.sans-serif": ["Arial", "DejaVu Sans"], "axes.spines.top": False, "axes.spines.right": False})
+def plot_domain_markers_dotplot(
+    adata,
+    markers_df,
+    *,
+    domain_key="domain",
+    top_n=4,
+    layer=None,
+    cmap="Reds",
+    figsize=None,
+    save_path=None,
+    show=False,
+):
+    """Plot a publication-ready marker gene dotplot (% expressing vs scaled mean expression)."""
+    import scipy.sparse as sp
+
+    if domain_key not in adata.obs:
+        raise ValueError(f"Missing {domain_key!r} in adata.obs.")
+    if markers_df.empty:
+        raise ValueError("markers_df is empty.")
+
+    domains = adata.obs[domain_key].astype(str).to_numpy()
+    uniq_doms = sorted(np.unique(domains), key=lambda x: (len(x), x))
+
+    selected_genes = []
+    for dom in uniq_doms:
+        sub = markers_df[markers_df["domain"].astype(str) == dom]
+        for g in sub["gene"].astype(str).tolist()[: int(top_n)]:
+            if g in adata.var_names and g not in selected_genes:
+                selected_genes.append(g)
+    if not selected_genes:
+        raise ValueError("No genes from markers_df found in adata.var_names.")
+
+    X = adata[:, selected_genes].layers[layer] if layer is not None else adata[:, selected_genes].X
+    X_arr = X.toarray().astype(np.float64) if sp.issparse(X) else np.asarray(X, dtype=np.float64)
+
+    mean_mat = np.zeros((len(uniq_doms), len(selected_genes)), dtype=np.float64)
+    pct_mat = np.zeros((len(uniq_doms), len(selected_genes)), dtype=np.float64)
+    for i, dom in enumerate(uniq_doms):
+        m = domains == dom
+        mean_mat[i] = X_arr[m].mean(axis=0)
+        pct_mat[i] = (X_arr[m] > 0).mean(axis=0)
+
+    # Min-max scale per gene for clean visual contrast across markers
+    g_min = mean_mat.min(axis=0, keepdims=True)
+    g_ptp = np.maximum(mean_mat.max(axis=0, keepdims=True) - g_min, 1e-8)
+    scaled = (mean_mat - g_min) / g_ptp
+
+    fig_w = max(5.5, 0.38 * len(selected_genes) + 2.0)
+    fig_h = max(3.0, 0.42 * len(uniq_doms) + 1.4)
+    fig, ax = plt.subplots(figsize=figsize or (fig_w, fig_h))
+    xs, ys = np.meshgrid(np.arange(len(selected_genes)), np.arange(len(uniq_doms)))
+    sc_plot = ax.scatter(
+        xs.ravel(),
+        ys.ravel(),
+        s=np.clip(pct_mat.ravel(), 0.02, 1.0) * 160.0,
+        c=scaled.ravel(),
+        cmap=cmap,
+        vmin=0.0,
+        vmax=1.0,
+        edgecolors="#333333",
+        linewidths=0.4,
+    )
+    ax.set_xticks(np.arange(len(selected_genes)))
+    ax.set_xticklabels(selected_genes, rotation=55, ha="right", fontsize=7.5)
+    ax.set_yticks(np.arange(len(uniq_doms)))
+    ax.set_yticklabels(uniq_doms, fontsize=8)
+    ax.set_ylabel("Spatial Domain", fontsize=9)
+    ax.set_title("Domain Marker Expression (size=% expressing, color=scaled mean)", fontsize=9.5, fontweight="bold")
+    ax.set_xlim(-0.6, len(selected_genes) - 0.4)
+    ax.set_ylim(-0.6, len(uniq_doms) - 0.4)
+    ax.invert_yaxis()
+    cbar = fig.colorbar(sc_plot, ax=ax, fraction=0.03, pad=0.02)
+    cbar.set_label("Scaled mean", fontsize=7.5)
+    cbar.ax.tick_params(labelsize=7)
+    fig.tight_layout()
+    if save_path is not None:
+        parent = os.path.dirname(str(save_path))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        fig.savefig(save_path, dpi=300, bbox_inches="tight")
+        if not show:
+            plt.close(fig)
+    elif show:
+        plt.show()
+    return fig, ax
+
+
+@plt.rc_context({"font.sans-serif": ["Arial", "DejaVu Sans"], "axes.spines.top": False, "axes.spines.right": False})
+def plot_slice_composition(
+    adata,
+    *,
+    domain_key="domain",
+    batch_key="batch",
+    figsize=None,
+    save_path=None,
+    show=False,
+):
+    """Plot stacked per-slice domain composition proportions across multi-slice cohorts."""
+    import pandas as pd
+
+    if domain_key not in adata.obs or batch_key not in adata.obs:
+        raise ValueError(f"Both {domain_key!r} and {batch_key!r} must exist in adata.obs.")
+    ct = pd.crosstab(adata.obs[batch_key].astype(str), adata.obs[domain_key].astype(str))
+    uniq_doms = sorted(ct.columns.tolist(), key=lambda x: (len(x), x))
+    ct = ct.reindex(columns=uniq_doms, fill_value=0)
+    props = ct.div(ct.sum(axis=1).replace(0, 1), axis=0)
+
+    n_slices = len(props)
+    fig, ax = plt.subplots(figsize=figsize or (max(5.5, 0.55 * n_slices + 2.2), 3.8))
+    x = np.arange(n_slices)
+    bottom = np.zeros(n_slices, dtype=np.float64)
+    for i, dom in enumerate(uniq_doms):
+        vals = props[dom].to_numpy(dtype=np.float64)
+        ax.bar(
+            x, vals, bottom=bottom, label=dom,
+            color=_SAGE_PALETTE[i % len(_SAGE_PALETTE)], width=0.72, edgecolor="white", linewidth=0.4,
+        )
+        bottom += vals
+    ax.set_xticks(x)
+    ax.set_xticklabels(props.index.tolist(), rotation=45, ha="right", fontsize=8)
+    ax.set_ylabel("Domain Proportion", fontsize=9)
+    ax.set_ylim(0.0, 1.0)
+    ax.set_title("Per-Slice Spatial Domain Composition", fontsize=10, fontweight="bold")
+    ax.legend(title="Domain", loc="center left", bbox_to_anchor=(1.01, 0.5), frameon=False, fontsize=7.5, title_fontsize=8)
+    fig.tight_layout()
+    if save_path is not None:
+        parent = os.path.dirname(str(save_path))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        fig.savefig(save_path, dpi=300, bbox_inches="tight")
+        if not show:
+            plt.close(fig)
+    elif show:
+        plt.show()
+    return fig, ax

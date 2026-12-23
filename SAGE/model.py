@@ -222,14 +222,24 @@ class SwAVLoss(nn.Module):
 
 
 class DualBranchEncoder(nn.Module):
-    """Residual linear + nonlinear GCN encoder preserving Euclidean latent geometry.
+    """Residual linear + nonlinear GCN encoder with learnable multi-hop GPR propagation.
 
     The linear branch preserves whole-transcriptome marker amplitude for Gaussian clustering,
-    while the gated ELU+LayerNorm branch captures nonlinear interactions. Optional APPNP
-    propagation extends the spatial receptive field without over-parameterization.
+    while the gated ELU+LayerNorm branch captures nonlinear interactions. When
+    ``gpr_init_logits`` is provided, applies learnable 2-hop Generalized PageRank (GPR)
+    weights ``softmax(hop_logits)`` to adapt the spatial receptive field continuously.
     """
 
-    def __init__(self, in_dim, hid_dim, out_dim, dropout=0.05, appnp_steps=0, appnp_alpha=0.2):
+    def __init__(
+        self,
+        in_dim,
+        hid_dim,
+        out_dim,
+        dropout=0.05,
+        appnp_steps=0,
+        appnp_alpha=0.2,
+        gpr_init_logits=None,
+    ):
         super().__init__()
         self.appnp_steps = appnp_steps
         self.appnp_alpha = appnp_alpha
@@ -242,6 +252,10 @@ class DualBranchEncoder(nn.Module):
         self.fc_nl = nn.Linear(hid_dim, out_dim)
         self.nl_scale = nn.Parameter(torch.tensor(0.20))
         self.drop = nn.Dropout(dropout)
+        if gpr_init_logits is not None:
+            self.hop_logits = nn.Parameter(torch.tensor(gpr_init_logits, dtype=torch.float32))
+        else:
+            self.hop_logits = None
 
     @staticmethod
     def _propagate_cached(conv, x, normalized):
@@ -254,14 +268,21 @@ class DualBranchEncoder(nn.Module):
     def forward(self, x, normalized):
         z_lin = self.fc_lin(self._propagate_cached(self.gc_lin, x, normalized))
         h_nl = F.elu(self.norm_nl(self._propagate_cached(self.gc_nl, x, normalized)))
-        z = z_lin + self.nl_scale * self.fc_nl(self.drop(h_nl))
+        z0 = z_lin + self.nl_scale * self.fc_nl(self.drop(h_nl))
+        if self.hop_logits is not None:
+            edges, weights = normalized
+            z1 = self.gc_lin.propagate(edges, x=z0, edge_weight=weights, size=None)
+            z2 = self.gc_lin.propagate(edges, x=z1, edge_weight=weights, size=None)
+            w = F.softmax(self.hop_logits, dim=0)
+            return w[0] * z0 + w[1] * z1 + w[2] * z2
         if self.appnp_steps > 0:
             edges, weights = normalized
-            z0 = z
+            z = z0
             for _ in range(self.appnp_steps):
                 z_prop = self.gc_lin.propagate(edges, x=z, edge_weight=weights, size=None)
                 z = (1.0 - self.appnp_alpha) * z0 + self.appnp_alpha * z_prop
-        return z
+            return z
+        return z0
 
 
 class FastDecoder(nn.Module):
@@ -272,10 +293,29 @@ class FastDecoder(nn.Module):
         self.fc1 = nn.Linear(in_dim, hid_dim)
         self.gc1 = GCNConv(hid_dim, out_dim)
 
-    def forward(self, z, normalized):
+    def forward(self, z, normalized, batch_ids=None):
         edges, weights = normalized
         h = self.gc1.propagate(edges, x=self.fc1(z), edge_weight=weights, size=None)
         return F.linear(h, self.gc1.lin.weight, self.gc1.bias)
+
+
+class CondBatchDecoder(nn.Module):
+    """Batch-conditioned hidden-space decoder absorbing slice/donor technical shifts."""
+
+    def __init__(self, in_dim, hid_dim, out_dim, n_batches):
+        super().__init__()
+        self.fc1 = nn.Linear(in_dim, hid_dim)
+        self.gc1 = GCNConv(hid_dim, out_dim)
+        self.batch_bias = nn.Embedding(int(n_batches), out_dim)
+        nn.init.zeros_(self.batch_bias.weight)
+
+    def forward(self, z, normalized, batch_ids):
+        edges, weights = normalized
+        h = self.gc1.propagate(edges, x=self.fc1(z), edge_weight=weights, size=None)
+        out = F.linear(h, self.gc1.lin.weight, self.gc1.bias)
+        if batch_ids is not None:
+            out = out + self.batch_bias(batch_ids)
+        return out
 
 
 class GatedFusion(nn.Module):
@@ -313,12 +353,18 @@ def debiased_edge_infonce(
     *,
     pre_domain=None,
     consensus_freq=None,
+    batch_ids=None,
     cf_threshold=0.8,
     num_neg=64,
     tau=0.25,
     max_edges=32768,
 ):
-    """Consensus-Debiased Edge InfoNCE avoiding false-negative splitting of large domains."""
+    """Consensus- and batch-debiased Edge InfoNCE avoiding false-negative domain splitting.
+
+    When ``batch_ids`` is supplied (multi-slice integration), cross-slice negatives are
+    masked so contrastive repulsion acts strictly within each tissue section and never
+    pushes homologous biological domains from different donors/slices apart.
+    """
     src, dst = edge_index
     if src.numel() == 0:
         return p.new_zeros(())
@@ -335,6 +381,10 @@ def debiased_edge_infonce(
     elif pre_domain is not None:
         mask = pre_domain[src].unsqueeze(1) == pre_domain[neg_idx].unsqueeze(0)
 
+    if batch_ids is not None:
+        cross_batch = batch_ids[src].unsqueeze(1) != batch_ids[neg_idx].unsqueeze(0)
+        mask = cross_batch if mask is None else (mask | cross_batch)
+
     if mask is not None:
         all_same = mask.all(dim=1, keepdim=True)
         neg = neg.masked_fill(mask & (~all_same), -1e4)
@@ -343,17 +393,44 @@ def debiased_edge_infonce(
     return F.cross_entropy(logits, torch.zeros(logits.size(0), dtype=torch.long, device=p.device))
 
 
+def batch_aware_edge_infonce(
+    p,
+    edge_index,
+    batch_ids,
+    *,
+    pre_domain=None,
+    consensus_freq=None,
+    cf_threshold=0.8,
+    num_neg=64,
+    tau=0.25,
+    max_edges=32768,
+):
+    """Multi-slice within-batch Debiased Edge InfoNCE."""
+    return debiased_edge_infonce(
+        p,
+        edge_index,
+        pre_domain=pre_domain,
+        consensus_freq=consensus_freq,
+        batch_ids=batch_ids,
+        cf_threshold=cf_threshold,
+        num_neg=num_neg,
+        tau=tau,
+        max_edges=max_edges,
+    )
+
+
 def debiased_cross_view_infonce(
     p1,
     p2,
     *,
     pre_domain=None,
     consensus_freq=None,
+    batch_ids=None,
     cf_threshold=0.8,
     batch_size=1024,
     tau=0.25,
 ):
-    """Consensus-Debiased symmetric cross-view InfoNCE aligning spatial & feature views."""
+    """Consensus- and batch-debiased symmetric cross-view InfoNCE aligning spatial & feature views."""
     n = p1.size(0)
     if n > batch_size:
         idx = torch.randperm(n, device=p1.device)[:batch_size]
@@ -373,6 +450,11 @@ def debiased_cross_view_infonce(
         d = pre_domain[idx] if idx is not None else pre_domain
         mask = (d.unsqueeze(1) == d.unsqueeze(0)) & (~eye)
 
+    if batch_ids is not None:
+        b_sub = batch_ids[idx] if idx is not None else batch_ids
+        cross_b = (b_sub.unsqueeze(1) != b_sub.unsqueeze(0)) & (~eye)
+        mask = cross_b if mask is None else (mask | cross_b)
+
     if mask is not None:
         l1 = logits.masked_fill(mask, -1e4)
         l2 = logits.T.masked_fill(mask.T, -1e4)
@@ -383,7 +465,7 @@ def debiased_cross_view_infonce(
 
 
 class SAGEv2Model(nn.Module):
-    """SAGE v2.0 dual-view residual contrastive autoencoder."""
+    """SAGE v2.0 dual-view residual GPR contrastive autoencoder (single- or multi-slice)."""
 
     def __init__(
         self,
@@ -393,29 +475,54 @@ class SAGEv2Model(nn.Module):
         dropout=0.05,
         appnp_coord=0,
         appnp_alpha=0.2,
+        gpr_init_logits=None,
+        n_batches=None,
     ):
         super().__init__()
         self.dim_in_features = dim_in_features
         self.dim_hid_features = dim_hid_features
         self.dim_out_features = dim_out_features
+        self.n_batches = int(n_batches) if n_batches is not None else 1
 
         self.encode_gcn_coord = DualBranchEncoder(
-            dim_in_features, dim_hid_features, dim_out_features,
-            dropout=dropout, appnp_steps=appnp_coord, appnp_alpha=appnp_alpha,
+            dim_in_features,
+            dim_hid_features,
+            dim_out_features,
+            dropout=dropout,
+            appnp_steps=appnp_coord,
+            appnp_alpha=appnp_alpha,
+            gpr_init_logits=gpr_init_logits,
         )
         self.encode_gcn_feat = DualBranchEncoder(
             dim_in_features, dim_hid_features, dim_out_features,
             dropout=dropout, appnp_steps=0,
         )
         self.attentionlayer = GatedFusion(dim_out_features)
-        self.decode_gcn_coord = FastDecoder(dim_out_features, dim_hid_features, dim_in_features)
-        self.decode_gcn_feat = FastDecoder(dim_out_features, dim_hid_features, dim_in_features)
-        self.decode_gcn_att = FastDecoder(dim_out_features, dim_hid_features, dim_in_features)
+        if self.n_batches > 1:
+            self.decode_gcn_coord = CondBatchDecoder(
+                dim_out_features, dim_hid_features, dim_in_features, self.n_batches
+            )
+            self.decode_gcn_feat = CondBatchDecoder(
+                dim_out_features, dim_hid_features, dim_in_features, self.n_batches
+            )
+            self.decode_gcn_att = CondBatchDecoder(
+                dim_out_features, dim_hid_features, dim_in_features, self.n_batches
+            )
+        else:
+            self.decode_gcn_coord = FastDecoder(dim_out_features, dim_hid_features, dim_in_features)
+            self.decode_gcn_feat = FastDecoder(dim_out_features, dim_hid_features, dim_in_features)
+            self.decode_gcn_att = FastDecoder(dim_out_features, dim_hid_features, dim_in_features)
         self.proj_coord = ProjectionHead(dim_out_features, 32)
         self.proj_feat = ProjectionHead(dim_out_features, 32)
         self.proj_att = ProjectionHead(dim_out_features, 32)
 
-    def forward(self, features, normalized_graphs, *, reconstruct=True):
+    @property
+    def hop_weights(self):
+        if self.encode_gcn_coord.hop_logits is None:
+            return None
+        return F.softmax(self.encode_gcn_coord.hop_logits.detach(), dim=0).cpu().tolist()
+
+    def forward(self, features, normalized_graphs, *, reconstruct=True, batch_ids=None):
         ng_c, ng_f, ng_comb = normalized_graphs
         emb_latent_coord = self.encode_gcn_coord(features, ng_c)
         emb_latent_feat = self.encode_gcn_feat(features, ng_f)
@@ -428,8 +535,8 @@ class SAGEv2Model(nn.Module):
         }
         if reconstruct:
             results.update(
-                emb_recon_coord=self.decode_gcn_coord(emb_latent_coord, ng_c),
-                emb_recon_feat=self.decode_gcn_feat(emb_latent_feat, ng_f),
-                emb_recon_att=self.decode_gcn_att(emb_latent_att, ng_comb),
+                emb_recon_coord=self.decode_gcn_coord(emb_latent_coord, ng_c, batch_ids),
+                emb_recon_feat=self.decode_gcn_feat(emb_latent_feat, ng_f, batch_ids),
+                emb_recon_att=self.decode_gcn_att(emb_latent_att, ng_comb, batch_ids),
             )
         return results

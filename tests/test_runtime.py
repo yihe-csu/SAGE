@@ -163,7 +163,7 @@ class RuntimeTests(unittest.TestCase):
         modules = {"rpy2": SimpleNamespace(robjects=robjects), "rpy2.robjects": robjects}
         with patch.dict("sys.modules", modules):
             with patch("SAGE.utils.refine_label", return_value=list(map(str, labels_b))) as refine:
-                SAGE.clustering(a, a.obsm["X_pca"], n_clusters=2, refinement=True)
+                SAGE.clustering(a, a.obsm["X_pca"], method="mclust", n_clusters=2, refinement=True)
                 refine.assert_called_once()
             self.assertEqual(calls, [42, 7, 13])
             np.testing.assert_array_equal(a.obs["domain_raw"].to_numpy(), labels_b)
@@ -172,7 +172,7 @@ class RuntimeTests(unittest.TestCase):
             r.return_value = lambda data, clusters, model_name: SimpleNamespace(
                 rx2={"classification": labels_a, "loglik": [-10.0]}.__getitem__
             )
-            SAGE.clustering(a, a.obsm["X_pca"], n_clusters=2, refinement=False, mclust_seeds=None)
+            SAGE.clustering(a, a.obsm["X_pca"], method="mclust", n_clusters=2, refinement=False, mclust_seeds=None)
             self.assertEqual(calls, [42])
             np.testing.assert_array_equal(a.obs["domain"].to_numpy(), labels_a)
 
