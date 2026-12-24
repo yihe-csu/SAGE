@@ -8,7 +8,7 @@ import scipy.sparse as sp
 import torch
 
 from . import _seeds
-from ._graphs import cosine_topk, spatial_granularity
+from ._graphs import cosine_topk, spatial_granularity, spatial_tiles_kdtree
 from .SAGE import SAGE
 from .preprocess import (
     consensus_clustering,
@@ -68,6 +68,10 @@ def run_pipeline(
     mini_batch="auto",
     tile_size=2048,
     tiles_per_batch=4,
+    hmrf_beta="auto",
+    cov_shrink=0.0,
+    extra_views=None,
+    return_trainer=False,
 ):
     """Run the end-to-end zero-R SAGE v2.0 workflow in one call and return ``AnnData``.
 
@@ -115,6 +119,10 @@ def run_pipeline(
             store_reconstruction=store_reconstruction,
             preprocess_data=preprocess_data,
             layer=None,
+            hmrf_beta=hmrf_beta,
+            cov_shrink=cov_shrink,
+            extra_views=extra_views,
+            return_trainer=return_trainer,
         )
 
     # 1. Standard preprocessing if needed
@@ -185,12 +193,36 @@ def run_pipeline(
     )
 
     # 3. GPU-accelerated NMF topic modeling & HSG selection
+    # For ultra-large tissues (> 30k spots), run topic/HSG discovery on a spatially stratified
+    # 20k subsample and project the selected HSGs back to the full matrix for fast O(N) scaling.
     eff_topics = min(int(n_topics), work.n_obs - 1, work.n_vars)
     if eff_topics >= 2 and work.n_vars > 50:
-        topics_selection(work, n_topics=eff_topics, device=dev)
         n_genes = min(int(n_hvg), work.n_vars)
-        genes_selection(work, n_genes=n_genes, compute_markers=compute_markers)
-        get_feature(work)
+        if work.n_obs > 30_000:
+            tiles = spatial_tiles_kdtree(work.obsm["spatial"], target_size=1024)
+            rng_sub = np.random.default_rng(int(random_seed))
+            per_tile = max(1, 20_000 // max(len(tiles), 1))
+            sub_idx = np.sort(
+                np.concatenate(
+                    [
+                        t if len(t) <= per_tile else rng_sub.choice(t, size=per_tile, replace=False)
+                        for t in tiles
+                    ]
+                )
+            )
+            sub_ad = work[sub_idx].copy()
+            topics_selection(sub_ad, n_topics=eff_topics, device=dev)
+            genes_selection(sub_ad, n_genes=n_genes, compute_markers=compute_markers)
+            work.var["HSG"] = sub_ad.var["HSG"].reindex(work.var_names, fill_value=False).to_numpy()
+            if "genes_mri" in sub_ad.var:
+                work.var["genes_mri"] = sub_ad.var["genes_mri"].reindex(work.var_names).to_numpy()
+            if "marker_genes_all_dict" in sub_ad.uns:
+                work.uns["marker_genes_all_dict"] = sub_ad.uns["marker_genes_all_dict"]
+            get_feature(work)
+        else:
+            topics_selection(work, n_topics=eff_topics, device=dev)
+            genes_selection(work, n_genes=n_genes, compute_markers=compute_markers)
+            get_feature(work)
     else:
         work.var["HSG"] = True
         get_feature(work)
@@ -209,6 +241,7 @@ def run_pipeline(
         mini_batch=mini_batch,
         tile_size=tile_size,
         tiles_per_batch=tiles_per_batch,
+        extra_views=extra_views,
     )
     result = trainer.train()
 
@@ -223,8 +256,10 @@ def run_pipeline(
         radius=eff_radius,
         refinement=do_refine,
         k_range=k_range,
+        hmrf_beta=hmrf_beta,
+        cov_shrink=cov_shrink,
     )
-    return result
+    return (result, trainer) if return_trainer else result
 
 
 def _align_slice_genes(slices):
@@ -294,6 +329,10 @@ def integrate_slices(
     preprocess_data=True,
     layer=None,
     cross_batch_pull=0.0,
+    hmrf_beta="auto",
+    cov_shrink=0.0,
+    extra_views=None,
+    return_trainer=False,
 ):
     """Jointly integrate multiple spatial transcriptomics slices (multi-section / 3D / multi-donor).
 
@@ -337,6 +376,10 @@ def integrate_slices(
             for s in aligned:
                 s.X = s.layers[layer].copy()
         work = ad.concat(aligned, label=batch_key, keys=names, index_unique="-", join="inner")
+        for s in aligned:
+            if "gene_ids" in s.var:
+                work.var["gene_ids"] = s[:, work.var_names].var["gene_ids"].astype(str).to_numpy()
+                break
     else:
         if "spatial" not in work.obsm:
             raise ValueError("integrate_slices requires spatial coordinates in adata.obsm['spatial'].")
@@ -349,19 +392,50 @@ def integrate_slices(
 
     # 1. Per-slice normalization & shared HVG selection
     if preprocess_data:
-        if _looks_like_raw_counts(work.X):
+        raw_counts = _looks_like_raw_counts(work.X)
+        n_top = min(int(n_hvg), work.n_vars)
+        if raw_counts:
             if work.n_vars > 50:
                 sc.pp.filter_genes(work, min_cells=min(5, max(1, work.n_obs // 50)))
+                n_top = min(int(n_hvg), work.n_vars)
+            if n_top < work.n_vars:
+                try:
+                    sc.pp.highly_variable_genes(
+                        work, flavor="seurat_v3", n_top_genes=n_top, batch_key=batch_key
+                    )
+                except Exception:
+                    sc.pp.highly_variable_genes(work, flavor="seurat_v3", n_top_genes=n_top)
+            else:
+                work.var["highly_variable"] = True
             sc.pp.normalize_total(work, target_sum=1e4)
             sc.pp.log1p(work)
-        n_top = min(int(n_hvg), work.n_vars)
-        if n_top < work.n_vars:
-            try:
-                sc.pp.highly_variable_genes(work, n_top_genes=n_top, batch_key=batch_key)
-            except Exception:
-                sc.pp.highly_variable_genes(work, n_top_genes=n_top)
         else:
-            work.var["highly_variable"] = True
+            # For already log-normalized matrices, rank genes by mean within-slice variance
+            # to retain spatially structured markers rather than ultra-sparse dispersion noise.
+            if n_top < work.n_vars:
+                X_mat = work.X.tocsr() if sp.issparse(work.X) else np.asarray(work.X, dtype=np.float32)
+                b_vals = work.obs[batch_key].to_numpy()
+                var_acc = np.zeros(work.n_vars, dtype=np.float64)
+                n_b = 0
+                for b in np.unique(b_vals):
+                    m = b_vals == b
+                    if int(m.sum()) < 2:
+                        continue
+                    sub = X_mat[m]
+                    if sp.issparse(sub):
+                        mu = np.asarray(sub.mean(axis=0)).ravel()
+                        mu2 = np.asarray(sub.power(2).mean(axis=0)).ravel()
+                        var_acc += np.maximum(mu2 - mu * mu, 0.0)
+                    else:
+                        var_acc += np.var(sub, axis=0)
+                    n_b += 1
+                var_score = var_acc / max(n_b, 1)
+                top_idx = np.argsort(var_score)[::-1][:n_top]
+                hvg_sel = np.zeros(work.n_vars, dtype=bool)
+                hvg_sel[top_idx] = True
+                work.var["highly_variable"] = hvg_sel
+            else:
+                work.var["highly_variable"] = True
     elif "highly_variable" not in work.var:
         work.var["highly_variable"] = True
 
@@ -406,7 +480,18 @@ def integrate_slices(
         key_added="sage_multi_init",
         random_state=random_seed,
     )
-    sc.tl.leiden(work, resolution=0.8, random_state=random_seed, neighbors_key="sage_multi_init")
+    try:
+        sc.tl.leiden(
+            work,
+            resolution=0.8,
+            random_state=random_seed,
+            neighbors_key="sage_multi_init",
+            flavor="igraph",
+            n_iterations=2,
+            directed=False,
+        )
+    except Exception:
+        sc.tl.leiden(work, resolution=0.8, random_state=random_seed, neighbors_key="sage_multi_init")
     work.obs["pre_domain"] = work.obs["leiden"].astype("category")
 
     # 4. Joint Multi-Slice SAGE v2 training (auto mini-batch when combined N > 20,000)
@@ -422,6 +507,7 @@ def integrate_slices(
         tile_size=tile_size,
         tiles_per_batch=tiles_per_batch,
         cross_batch_pull=cross_batch_pull,
+        extra_views=extra_views,
     )
     result = trainer.train()
 
@@ -442,5 +528,7 @@ def integrate_slices(
         refinement=do_refine,
         k_range=k_range,
         batch_key=batch_key,
+        hmrf_beta=hmrf_beta,
+        cov_shrink=cov_shrink,
     )
-    return result
+    return (result, trainer) if return_trainer else result

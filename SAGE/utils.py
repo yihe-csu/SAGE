@@ -59,6 +59,26 @@ def mclust_R(adata, data, num_cluster, modelNames="EEE", random_seed=_seeds.DEFA
     return adata
 
 
+def _resolve_hmrf_adj(adata, *, batch_key=None):
+    for key in ("adj_opt", "adj"):
+        if key in adata.obsp and sp.issparse(adata.obsp[key]):
+            return adata.obsp[key]
+    if "spatial" in adata.obsm and adata.n_obs >= 4:
+        coords = np.asarray(adata.obsm["spatial"], dtype=np.float64)
+        batch_ids = adata.obs[batch_key].to_numpy() if (batch_key is not None and batch_key in adata.obs) else None
+        nbrs = spatial_neighbors(coords, min(6, adata.n_obs - 1), batch_ids=batch_ids)
+        rows = np.repeat(np.arange(adata.n_obs), nbrs.shape[1])
+        cols = nbrs.ravel()
+        valid = cols >= 0
+        if valid.any():
+            A = sp.csr_matrix(
+                (np.ones(int(valid.sum()), dtype=np.float32), (rows[valid], cols[valid])),
+                shape=(adata.n_obs, adata.n_obs),
+            )
+            return A.maximum(A.T)
+    return None
+
+
 def clustering(
     adata,
     data,
@@ -71,29 +91,57 @@ def clustering(
     mclust_seeds=(42, 7, 13),
     k_range=(3, 12),
     batch_key=None,
+    hmrf_beta="auto",
+    cov_shrink=0.0,
 ):
     """Cluster an embedding and optionally refine labels with spatial majority voting.
 
-    ``method="gmm"`` (default) fits a pure-Python exact EEE (tied full-covariance)
-    Gaussian Mixture Model without requiring R or ``rpy2``, supports ``n_clusters="auto"``
-    via BIC over ``k_range``, and stores posterior probabilities (``adata.obsm['domain_prob']``)
-    and normalized boundary uncertainty (``adata.obs['domain_uncertainty']``).
+    ``method="gmm"`` (default) fits a pure-Python Spatial HMRF-EEE Gaussian Mixture Model
+    without requiring R or ``rpy2``: when spatial graph/coordinates are present and
+    ``hmrf_beta="auto"`` (or ``> 0``), couples the E-step with a Potts/MRF neighbor-posterior
+    prior (``beta=1.5`` by default) and optional tied-to-full covariance shrinkage
+    (``cov_shrink``). Supports ``n_clusters="auto"`` via BIC over ``k_range`` and stores
+    posterior probabilities (``adata.obsm['domain_prob']``) and normalized boundary
+    uncertainty (``adata.obs['domain_uncertainty']``).
     ``method="mclust"`` runs the legacy R Mclust backend.
     """
     if method == "gmm":
+        spatial_adj = None
+        if hmrf_beta == "auto":
+            spatial_adj = _resolve_hmrf_adj(adata, batch_key=batch_key)
+            eff_beta = 1.5 if spatial_adj is not None else 0.0
+        else:
+            eff_beta = float(hmrf_beta)
+            if eff_beta > 0.0:
+                spatial_adj = _resolve_hmrf_adj(adata, batch_key=batch_key)
         if n_clusters == "auto":
-            fit = select_k_eee_gmm(data, k_range=k_range, seeds=mclust_seeds)
+            fit = select_k_eee_gmm(
+                data,
+                k_range=k_range,
+                spatial_adj=spatial_adj,
+                hmrf_beta=eff_beta,
+                cov_shrink=cov_shrink,
+                seeds=mclust_seeds,
+            )
             k_used = fit["selected_k"]
             adata.uns["sage_gmm_bic_curve"] = fit["bic_curve"]
         else:
             k_used = int(n_clusters)
-            fit = fit_eee_gmm(data, k_used, seeds=mclust_seeds)
+            fit = fit_eee_gmm(
+                data,
+                k_used,
+                spatial_adj=spatial_adj,
+                hmrf_beta=eff_beta,
+                cov_shrink=cov_shrink,
+                seeds=mclust_seeds,
+            )
         adata.obs["gmm"] = pd.Categorical(fit["labels"])
         adata.obs["domain"] = adata.obs["gmm"]
         adata.obsm["domain_prob"] = fit["probs"]
         adata.obs["domain_uncertainty"] = fit["uncertainty"]
         adata.uns["sage_gmm_bic"] = fit["bic"]
-        print(f">>> Clustering completed using pure-Python EEE-GMM with {k_used} clusters (BIC={fit['bic']:.1f}).")
+        tag = f"Spatial HMRF-EEE-GMM (beta={eff_beta:g})" if (spatial_adj is not None and eff_beta > 0) else "pure-Python EEE-GMM"
+        print(f">>> Clustering completed using {tag} with {k_used} clusters (BIC={fit['bic']:.1f}).")
         print(">>> adata.obs['domain'], ['gmm'], ['domain_uncertainty'] & adata.obsm['domain_prob'] generated!")
 
     elif method == "mclust":

@@ -23,6 +23,7 @@ from scipy import stats
 
 from . import _seeds
 from ._graphs import spatial_neighbors
+from ._lr_db import get_lr_database
 
 
 def _bh_fdr(pvals):
@@ -625,3 +626,249 @@ def summarize_spatial_architecture(
         out["slice_counts"] = ct
         out["slice_composition"] = ct.div(ct.sum(axis=1).replace(0, 1), axis=0)
     return out
+
+
+def score_interface_lr(
+    adata,
+    domain_a,
+    domain_b,
+    *,
+    domain_key="domain",
+    batch_key=None,
+    lr_pairs=None,
+    species="auto",
+    layer=None,
+    n_neighbors=6,
+    n_perms=200,
+    min_edges=10,
+    random_seed=_seeds.DEFAULT_SEED,
+):
+    """Score directional Ligand-Receptor (L-R) signaling across a physical domain-domain interface.
+
+    Tests both ``A->B`` (ligand expressed in ``domain_a``, receptor in ``domain_b``) and
+    ``B->A`` directions strictly on physical cross-domain edges of the per-slice spatial graph,
+    with permutation z-scores and Benjamini-Hochberg FDR against random edge endpoints.
+    """
+    if domain_key not in adata.obs:
+        raise ValueError(f"Missing domain column {domain_key!r} in adata.obs.")
+    da, db = str(domain_a), str(domain_b)
+    domains = adata.obs[domain_key].astype(str).to_numpy()
+    adj = _build_per_slice_spatial_adj(adata, n_neighbors=n_neighbors, batch_key=batch_key)
+    coo = adj.tocoo()
+
+    # Directed edges from A -> B
+    ab_mask = (domains[coo.row] == da) & (domains[coo.col] == db)
+    u_a = coo.row[ab_mask]
+    v_b = coo.col[ab_mask]
+    n_edges = len(u_a)
+    if n_edges < int(min_edges):
+        return pd.DataFrame(
+            columns=[
+                "direction", "ligand", "receptor", "pathway", "category",
+                "score", "zscore", "pval", "fdr", "pct_ligand", "pct_receptor", "n_edges",
+            ]
+        )
+
+    db_df = (
+        lr_pairs.copy()
+        if lr_pairs is not None
+        else get_lr_database(species=species, var_names=adata.var_names)
+    )
+    if "pathway" not in db_df.columns:
+        db_df["pathway"] = "custom"
+    if "category" not in db_df.columns:
+        db_df["category"] = "custom"
+
+    var_map = {str(g): i for i, g in enumerate(adata.var_names)}
+    valid_rows = []
+    for r in db_df.itertuples(index=False):
+        li = var_map.get(str(r.ligand))
+        ri = var_map.get(str(r.receptor))
+        if li is not None and ri is not None:
+            valid_rows.append((str(r.ligand), str(r.receptor), str(r.pathway), str(r.category), li, ri))
+    if not valid_rows:
+        return pd.DataFrame(
+            columns=[
+                "direction", "ligand", "receptor", "pathway", "category",
+                "score", "zscore", "pval", "fdr", "pct_ligand", "pct_receptor", "n_edges",
+            ]
+        )
+
+    X = _get_expr_matrix(adata, layer=layer)
+    # Extract only the compact matrix of active L-R genes (typically ~100-200 columns)
+    uniq_gene_idx = sorted({x[4] for x in valid_rows} | {x[5] for x in valid_rows})
+    g_pos = {gi: k for k, gi in enumerate(uniq_gene_idx)}
+    X_sub = X[:, uniq_gene_idx]
+    X_arr = X_sub.toarray().astype(np.float64) if sp.issparse(X_sub) else np.asarray(X_sub, dtype=np.float64)
+
+    n_obs = adata.n_obs
+    l_cols = np.array([g_pos[x[4]] for x in valid_rows], dtype=np.intp)
+    r_cols = np.array([g_pos[x[5]] for x in valid_rows], dtype=np.intp)
+
+    # Observed directional scores on physical A<->B edges
+    Xa_L = X_arr[u_a][:, l_cols]
+    Xb_R = X_arr[v_b][:, r_cols]
+    obs_ab = np.mean(Xa_L * Xb_R, axis=0)
+    pct_l_ab = np.mean(Xa_L > 0, axis=0)
+    pct_r_ab = np.mean(Xb_R > 0, axis=0)
+
+    Xb_L = X_arr[v_b][:, l_cols]
+    Xa_R = X_arr[u_a][:, r_cols]
+    obs_ba = np.mean(Xb_L * Xa_R, axis=0)
+    pct_l_ba = np.mean(Xb_L > 0, axis=0)
+    pct_r_ba = np.mean(Xa_R > 0, axis=0)
+
+    # Vectorized null permutations sampling random tissue edges of same count n_edges
+    rng = np.random.default_rng(int(random_seed))
+    n_p = int(n_perms)
+    m_pairs = len(valid_rows)
+    null_sum = np.zeros(m_pairs, dtype=np.float64)
+    null_sum2 = np.zeros(m_pairs, dtype=np.float64)
+    ge_ab = np.zeros(m_pairs, dtype=np.int64)
+    ge_ba = np.zeros(m_pairs, dtype=np.int64)
+
+    all_src = coo.row
+    all_dst = coo.col
+    n_total_e = len(all_src)
+    for _ in range(n_p):
+        e_idx = rng.integers(0, n_total_e, size=n_edges)
+        su, sv = all_src[e_idx], all_dst[e_idx]
+        s_null = np.mean(X_arr[su][:, l_cols] * X_arr[sv][:, r_cols], axis=0)
+        null_sum += s_null
+        null_sum2 += s_null * s_null
+        ge_ab += s_null >= obs_ab
+        ge_ba += s_null >= obs_ba
+
+    null_mu = null_sum / float(n_p)
+    null_sd = np.sqrt(np.maximum(null_sum2 / float(n_p) - null_mu * null_mu, 0.0))
+
+    records = []
+    for direction, obs, pct_l, pct_r, ge in [
+        (f"{da}->{db}", obs_ab, pct_l_ab, pct_r_ab, ge_ab),
+        (f"{db}->{da}", obs_ba, pct_l_ba, pct_r_ba, ge_ba),
+    ]:
+        z = np.divide(obs - null_mu, null_sd, out=np.zeros_like(obs), where=null_sd > 1e-10)
+        pval = (ge + 1.0) / (float(n_p) + 1.0)
+        fdr = _bh_fdr(pval)
+        for idx_i, meta in enumerate(valid_rows):
+            if obs[idx_i] <= 0:
+                continue
+            records.append(
+                {
+                    "direction": direction,
+                    "ligand": meta[0],
+                    "receptor": meta[1],
+                    "pathway": meta[2],
+                    "category": meta[3],
+                    "score": float(obs[idx_i]),
+                    "zscore": float(z[idx_i]),
+                    "pval": float(pval[idx_i]),
+                    "fdr": float(fdr[idx_i]),
+                    "pct_ligand": float(pct_l[idx_i]),
+                    "pct_receptor": float(pct_r[idx_i]),
+                    "n_edges": int(n_edges),
+                }
+            )
+    if not records:
+        return pd.DataFrame(
+            columns=[
+                "direction", "ligand", "receptor", "pathway", "category",
+                "score", "zscore", "pval", "fdr", "pct_ligand", "pct_receptor", "n_edges",
+            ]
+        )
+    df = pd.DataFrame(records).sort_values(["zscore", "score"], ascending=[False, False]).reset_index(drop=True)
+    return df
+
+
+def compute_spatial_gradient(
+    adata,
+    start_domain,
+    end_domain=None,
+    *,
+    domain_key="domain",
+    emb_key="emb_latent_att",
+    batch_key=None,
+    layer=None,
+    n_neighbors=10,
+    n_top_genes=50,
+):
+    """Compute a continuous spatial-latent transition gradient (pseudotime in [0, 1]) & driver genes.
+
+    Solves a harmonic diffusion potential on the combined spatial + latent graph anchored at
+    ``start_domain`` (0.0) and ``end_domain`` (1.0), or normalized geodesic latent distance
+    from ``start_domain`` when ``end_domain`` is omitted. Stores ``adata.obs['spatial_gradient']``
+    and returns top gradient-correlated genes with BH-FDR.
+    """
+    if domain_key not in adata.obs:
+        raise ValueError(f"Missing domain column {domain_key!r} in adata.obs.")
+    domains = adata.obs[domain_key].astype(str).to_numpy()
+    start_mask = domains == str(start_domain)
+    if not start_mask.any():
+        raise ValueError(f"start_domain {start_domain!r} not found in adata.obs[{domain_key!r}].")
+
+    adj = _build_per_slice_spatial_adj(adata, n_neighbors=n_neighbors, batch_key=batch_key)
+    n = adata.n_obs
+
+    if end_domain is not None:
+        end_mask = domains == str(end_domain)
+        if not end_mask.any():
+            raise ValueError(f"end_domain {end_domain!r} not found in adata.obs[{domain_key!r}].")
+        # Solve harmonic boundary-value diffusion u = W u with u(start)=0, u(end)=1
+        deg = np.asarray(adj.sum(axis=1)).ravel()
+        inv_deg = np.divide(1.0, deg, out=np.zeros_like(deg), where=deg > 0)
+        W = sp.diags(inv_deg) @ adj
+        u = np.full(n, 0.5, dtype=np.float64)
+        u[start_mask] = 0.0
+        u[end_mask] = 1.0
+        free = ~(start_mask | end_mask)
+        for _ in range(150):
+            u_new = W @ u
+            u[free] = u_new[free]
+            u[start_mask] = 0.0
+            u[end_mask] = 1.0
+        grad = np.clip(u, 0.0, 1.0).astype(np.float32)
+    else:
+        if emb_key not in adata.obsm:
+            raise ValueError(f"Missing embedding {emb_key!r} in adata.obsm.")
+        emb = np.asarray(adata.obsm[emb_key], dtype=np.float64)
+        centroid = emb[start_mask].mean(axis=0, keepdims=True)
+        dist = np.linalg.norm(emb - centroid, axis=1)
+        lo, hi = float(np.quantile(dist, 0.01)), float(np.quantile(dist, 0.99))
+        grad = np.clip((dist - lo) / max(hi - lo, 1e-8), 0.0, 1.0).astype(np.float32)
+
+    adata.obs["spatial_gradient"] = grad
+
+    # Fast sparse-safe Pearson correlation with every gene
+    X = _get_expr_matrix(adata, layer=layer)
+    g_c = grad.astype(np.float64) - float(np.mean(grad))
+    g_norm = float(np.linalg.norm(g_c))
+    n_vars = X.shape[1]
+    if g_norm < 1e-12 or n < 3:
+        return pd.DataFrame(columns=["gene", "corr", "pval", "fdr"])
+
+    if sp.issparse(X):
+        means = np.asarray(X.mean(axis=0), dtype=np.float64).ravel()
+        sq_means = np.asarray(X.multiply(X).mean(axis=0), dtype=np.float64).ravel()
+        cov = np.asarray(X.T @ g_c, dtype=np.float64).ravel()
+        x_norm = np.sqrt(np.maximum(n * (sq_means - means * means), 0.0))
+    else:
+        Xc = X - X.mean(axis=0, keepdims=True)
+        cov = Xc.T @ g_c
+        x_norm = np.linalg.norm(Xc, axis=0)
+
+    corr = np.divide(cov, x_norm * g_norm, out=np.zeros(n_vars, dtype=np.float64), where=x_norm > 1e-12)
+    corr = np.clip(corr, -0.999999, 0.999999)
+    t_val = corr * np.sqrt((n - 2.0) / np.maximum(1.0 - corr * corr, 1e-12))
+    pvals = np.where(x_norm > 1e-12, 2.0 * stats.t.sf(np.abs(t_val), df=n - 2), 1.0)
+    fdr = _bh_fdr(pvals)
+
+    order = np.argsort(-np.abs(corr))[: int(n_top_genes)]
+    genes = adata.var_names.astype(str).to_numpy()
+    return pd.DataFrame(
+        {
+            "gene": genes[order],
+            "corr": corr[order],
+            "pval": pvals[order],
+            "fdr": fdr[order],
+        }
+    )

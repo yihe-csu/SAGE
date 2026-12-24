@@ -77,6 +77,7 @@ class SAGE:
         tiles_per_batch=4,
         halo_hops=1,
         cross_batch_pull=0.0,
+        extra_views=None,
     ):
         if architecture not in {"v2", "v1"}:
             raise ValueError("architecture must be 'v2' or 'v1'.")
@@ -123,6 +124,25 @@ class SAGE:
         self.tiles_per_batch = int(tiles_per_batch)
         self.halo_hops = int(halo_hops)
         self.cross_batch_pull = float(cross_batch_pull)
+        self._extra_view_dims = {}
+        self._extra_cpu = {}
+        self._extra_gpu = {}
+        if extra_views is not None:
+            if architecture != "v2":
+                raise ValueError("extra_views multi-modal fusion requires architecture='v2'.")
+            view_map = (
+                {str(k): str(v) for k, v in extra_views.items()}
+                if isinstance(extra_views, dict)
+                else {str(k): str(k) for k in extra_views}
+            )
+            for vname, obsm_key in view_map.items():
+                if obsm_key not in adata.obsm:
+                    raise ValueError(f"Missing extra view obsm[{obsm_key!r}] in adata.obsm.")
+                arr = np.asarray(adata.obsm[obsm_key], dtype=np.float32)
+                if arr.ndim != 2 or arr.shape[0] != adata.n_obs or arr.shape[1] == 0 or not np.isfinite(arr).all():
+                    raise ValueError(f"Extra view {obsm_key!r} must be a finite 2-D matrix aligned to n_obs.")
+                self._extra_view_dims[vname] = int(arr.shape[1])
+                self._extra_cpu[vname] = arr
         self._use_mini_batch = (architecture == "v2") and (
             mini_batch is True or (mini_batch == "auto" and self.adata.n_obs > 20_000)
         )
@@ -159,6 +179,8 @@ class SAGE:
         else:
             self._features_cpu = None
             self.features = torch.as_tensor(feat_arr, dtype=torch.float32, device=self.device)
+            for vname, arr in self._extra_cpu.items():
+                self._extra_gpu[vname] = torch.as_tensor(arr, dtype=torch.float32, device=self.device)
 
         if architecture == "v2":
             coord, feat, self.regime, self.spatial_granularity, self.spatial_irregularity = build_v2_graphs(
@@ -280,6 +302,7 @@ class SAGE:
                 dropout=0.05,
                 gpr_init_logits=gpr_init,
                 n_batches=self.n_batches if self.n_batches > 1 else None,
+                extra_view_dims=self._extra_view_dims or None,
             ).to(self.device)
         return SAGE_model(self.dim_input, self.dim_hid, self.dim_output).to(self.device)
 
@@ -290,6 +313,7 @@ class SAGE:
                 self._normalized_graphs,
                 reconstruct=reconstruct,
                 batch_ids=self._batch_ids,
+                extra_features=self._extra_gpu or None,
             )
         return self.model(
             self.features,
@@ -316,7 +340,15 @@ class SAGE:
             if self._batch_ids_cpu is not None
             else None
         )
-        return xb, ng, c_ei, f_ei, batch_b
+        extra_b = (
+            {
+                vname: torch.as_tensor(arr[node_idx], dtype=torch.float32, device=self.device)
+                for vname, arr in self._extra_cpu.items()
+            }
+            if self._extra_cpu
+            else None
+        )
+        return xb, ng, c_ei, f_ei, batch_b, extra_b
 
     def _interleaved_tile_order(self, rng):
         """Interleave tiles across slices so every mini-batch/inference chunk spans multiple slices."""
@@ -390,6 +422,15 @@ class SAGE:
         l_cv = debiased_cross_view_infonce(pc, pf, **cv_debias)
         graph_loss = w_c * l_edge_c + (1.0 - w_c) * l_edge_f + 0.30 * l_cv
 
+        if self.model.extra_projs is not None:
+            ex_losses = [
+                debiased_cross_view_infonce(
+                    pa, self.model.extra_projs[vname](results[f"emb_latent_{vname}"]), **cv_debias
+                )
+                for vname in self.model.extra_view_names
+            ]
+            graph_loss = graph_loss + 0.20 * (sum(ex_losses) / len(ex_losses))
+
         if direct_nce > 0:
             za_n = F.normalize(results["emb_latent_att"], dim=-1)
             graph_loss = graph_loss + direct_nce * debiased_edge_infonce(
@@ -407,7 +448,8 @@ class SAGE:
                 l_pull = F.mse_loss(za[c_edges[0]], za[c_edges[1]]) / za.var().clamp_min(1e-4)
                 graph_loss = graph_loss + self.cross_batch_pull * l_pull
 
-        loss_att = (results["alpha"].mean(dim=0) - 0.5).square().mean()
+        target_gate = 1.0 / float(results["alpha"].shape[1])
+        loss_att = (results["alpha"].mean(dim=0) - target_gate).square().mean()
         total_loss = (
             (self.lamda1 / 10.0) * w_rec * l_rec
             + w_graph * graph_loss
@@ -424,12 +466,15 @@ class SAGE:
     def _infer_mini_batch(self):
         """Halo-expanded chunked inference across spatial tiles with bounded GPU VRAM."""
         n_obs = self.adata.n_obs
+        n_views = 2 + len(self._extra_view_dims)
         out_buffers = {
             "emb_latent_att": np.empty((n_obs, self.dim_output), dtype=np.float32),
             "emb_latent_coord": np.empty((n_obs, self.dim_output), dtype=np.float32),
             "emb_latent_feat": np.empty((n_obs, self.dim_output), dtype=np.float32),
-            "alpha": np.empty((n_obs, 2), dtype=np.float32),
+            "alpha": np.empty((n_obs, n_views), dtype=np.float32),
         }
+        for vname in self._extra_view_dims:
+            out_buffers[f"emb_latent_{vname}"] = np.empty((n_obs, self.dim_output), dtype=np.float32)
         if self.store_reconstruction:
             for key in ("emb_recon_coord", "emb_recon_feat", "emb_recon_att"):
                 out_buffers[key] = np.empty((n_obs, self.dim_input), dtype=np.float32)
@@ -446,8 +491,10 @@ class SAGE:
                 halo_nodes, seed_pos = expand_khop_halo(
                     self._adj_coord_csr, seed_nodes, hops=self.halo_hops
                 )
-                xb, ng, _, _, batch_b = self._subgraph_tensors(halo_nodes)
-                res = self.model(xb, ng, reconstruct=self.store_reconstruction, batch_ids=batch_b)
+                xb, ng, _, _, batch_b, extra_b = self._subgraph_tensors(halo_nodes)
+                res = self.model(
+                    xb, ng, reconstruct=self.store_reconstruction, batch_ids=batch_b, extra_features=extra_b
+                )
                 for key, buf in out_buffers.items():
                     buf[seed_nodes] = res[key].detach().cpu().numpy()[seed_pos]
         return out_buffers
@@ -491,9 +538,9 @@ class SAGE:
                 chosen = tile_queue[:k_tiles]
                 del tile_queue[:k_tiles]
                 sub_nodes = np.unique(np.concatenate([self._tiles[t] for t in chosen]))
-                xb, ng, c_ei, f_ei, batch_b = self._subgraph_tensors(sub_nodes)
+                xb, ng, c_ei, f_ei, batch_b, extra_b = self._subgraph_tensors(sub_nodes)
                 pre_b = torch.as_tensor(self._pre_domain_cpu[sub_nodes], dtype=torch.long, device=self.device)
-                results = self.model(xb, ng, reconstruct=True, batch_ids=batch_b)
+                results = self.model(xb, ng, reconstruct=True, batch_ids=batch_b, extra_features=extra_b)
                 loss = self._v2_step_loss(
                     results,
                     x_var,
@@ -583,6 +630,7 @@ class SAGE:
                 "n_tiles": int(len(self._tiles)) if self._tiles is not None else 1,
                 "n_batches": int(self.n_batches),
                 "batch_key": self.batch_key,
+                "extra_views": list(self._extra_view_dims.keys()),
             }
 
         return self.adata

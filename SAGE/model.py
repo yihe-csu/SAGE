@@ -239,10 +239,12 @@ class DualBranchEncoder(nn.Module):
         appnp_steps=0,
         appnp_alpha=0.2,
         gpr_init_logits=None,
+        use_niche_dispersion=False,
     ):
         super().__init__()
         self.appnp_steps = appnp_steps
         self.appnp_alpha = appnp_alpha
+        self.use_niche_dispersion = bool(use_niche_dispersion)
 
         self.gc_lin = GCNConv(in_dim, hid_dim)
         self.fc_lin = nn.Linear(hid_dim, out_dim)
@@ -252,6 +254,17 @@ class DualBranchEncoder(nn.Module):
         self.fc_nl = nn.Linear(hid_dim, out_dim)
         self.nl_scale = nn.Parameter(torch.tensor(0.20))
         self.drop = nn.Dropout(dropout)
+        if self.use_niche_dispersion:
+            self.disp_proj = nn.Sequential(
+                nn.Linear(hid_dim, hid_dim),
+                nn.LayerNorm(hid_dim),
+                nn.ELU(),
+                nn.Linear(hid_dim, out_dim),
+            )
+            self.disp_scale = nn.Parameter(torch.tensor(0.15))
+        else:
+            self.disp_proj = None
+            self.disp_scale = None
         if gpr_init_logits is not None:
             self.hop_logits = nn.Parameter(torch.tensor(gpr_init_logits, dtype=torch.float32))
         else:
@@ -266,17 +279,27 @@ class DualBranchEncoder(nn.Module):
         return h
 
     def forward(self, x, normalized):
+        edges, weights = normalized
         z_lin = self.fc_lin(self._propagate_cached(self.gc_lin, x, normalized))
-        h_nl = F.elu(self.norm_nl(self._propagate_cached(self.gc_nl, x, normalized)))
-        z0 = z_lin + self.nl_scale * self.fc_nl(self.drop(h_nl))
+        if self.use_niche_dispersion:
+            h_self = self.gc_nl.lin(x)
+            mu = self.gc_nl.propagate(edges, x=h_self, edge_weight=weights, size=None)
+            h_nl_pre = mu + self.gc_nl.bias if self.gc_nl.bias is not None else mu
+            h_nl = F.elu(self.norm_nl(h_nl_pre))
+            z0 = z_lin + self.nl_scale * self.fc_nl(self.drop(h_nl))
+            # 2nd-order local neighborhood dispersion: Std_{N(i)}(h_j) = sqrt(E[h^2] - E[h]^2)
+            mu2 = self.gc_nl.propagate(edges, x=h_self * h_self, edge_weight=weights, size=None)
+            std_nbr = torch.sqrt((mu2 - mu * mu).clamp_min(1e-5))
+            z0 = z0 + self.disp_scale * self.disp_proj(std_nbr)
+        else:
+            h_nl = F.elu(self.norm_nl(self._propagate_cached(self.gc_nl, x, normalized)))
+            z0 = z_lin + self.nl_scale * self.fc_nl(self.drop(h_nl))
         if self.hop_logits is not None:
-            edges, weights = normalized
             z1 = self.gc_lin.propagate(edges, x=z0, edge_weight=weights, size=None)
             z2 = self.gc_lin.propagate(edges, x=z1, edge_weight=weights, size=None)
             w = F.softmax(self.hop_logits, dim=0)
             return w[0] * z0 + w[1] * z1 + w[2] * z2
         if self.appnp_steps > 0:
-            edges, weights = normalized
             z = z0
             for _ in range(self.appnp_steps):
                 z_prop = self.gc_lin.propagate(edges, x=z, edge_weight=weights, size=None)
@@ -328,6 +351,53 @@ class GatedFusion(nn.Module):
     def forward(self, z1, z2):
         alpha = F.softmax(self.gate(torch.cat((z1, z2), dim=-1)), dim=-1)
         return alpha[:, 0:1] * z1 + alpha[:, 1:2] * z2, alpha
+
+
+class MultiModalGatedFusion(nn.Module):
+    """Generalized M-view per-spot gated fusion with optional modality dropout.
+
+    Supports spatial + transcriptomic views plus arbitrary additional modalities
+    (e.g., H&E histology foundation-model embeddings, spatial proteomics, or ATAC).
+    """
+
+    def __init__(self, dim, n_views, modality_dropout=0.10):
+        super().__init__()
+        self.n_views = int(n_views)
+        self.modality_dropout = float(modality_dropout)
+        self.gate = nn.Sequential(
+            nn.Linear(dim * self.n_views, dim),
+            nn.Tanh(),
+            nn.Linear(dim, self.n_views),
+        )
+
+    def forward(self, views):
+        stacked = torch.stack(views, dim=1)  # (N, M, D)
+        logits = self.gate(torch.cat(views, dim=-1))  # (N, M)
+        if self.training and self.modality_dropout > 0 and self.n_views > 2:
+            # Randomly drop extra modalities (views >= 2) per spot so core ST views remain robust
+            drop = torch.rand((logits.size(0), self.n_views - 2), device=logits.device) < self.modality_dropout
+            logits = logits.clone()
+            logits[:, 2:] = logits[:, 2:].masked_fill(drop, -1e4)
+        alpha = F.softmax(logits, dim=-1)
+        fused = (stacked * alpha.unsqueeze(-1)).sum(dim=1)
+        return fused, alpha
+
+
+class ModalityEncoder(nn.Module):
+    """Lightweight residual MLP encoder projecting auxiliary modalities (H&E / protein / ATAC) into latent z."""
+
+    def __init__(self, in_dim, hid_dim, out_dim, dropout=0.10):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Linear(in_dim, hid_dim),
+            nn.LayerNorm(hid_dim),
+            nn.ELU(),
+            nn.Dropout(dropout),
+            nn.Linear(hid_dim, out_dim),
+        )
+
+    def forward(self, x):
+        return self.net(x)
 
 
 class ProjectionHead(nn.Module):
@@ -465,7 +535,7 @@ def debiased_cross_view_infonce(
 
 
 class SAGEv2Model(nn.Module):
-    """SAGE v2.0 dual-view residual GPR contrastive autoencoder (single- or multi-slice)."""
+    """SAGE v2.0 dual-view / multi-modal residual GPR contrastive autoencoder."""
 
     def __init__(
         self,
@@ -477,12 +547,16 @@ class SAGEv2Model(nn.Module):
         appnp_alpha=0.2,
         gpr_init_logits=None,
         n_batches=None,
+        extra_view_dims=None,
+        use_niche_dispersion=True,
     ):
         super().__init__()
         self.dim_in_features = dim_in_features
         self.dim_hid_features = dim_hid_features
         self.dim_out_features = dim_out_features
         self.n_batches = int(n_batches) if n_batches is not None else 1
+        self.extra_view_names = list(extra_view_dims.keys()) if extra_view_dims else []
+        self.use_niche_dispersion = bool(use_niche_dispersion)
 
         self.encode_gcn_coord = DualBranchEncoder(
             dim_in_features,
@@ -492,12 +566,27 @@ class SAGEv2Model(nn.Module):
             appnp_steps=appnp_coord,
             appnp_alpha=appnp_alpha,
             gpr_init_logits=gpr_init_logits,
+            use_niche_dispersion=self.use_niche_dispersion,
         )
         self.encode_gcn_feat = DualBranchEncoder(
             dim_in_features, dim_hid_features, dim_out_features,
             dropout=dropout, appnp_steps=0,
         )
-        self.attentionlayer = GatedFusion(dim_out_features)
+        if self.extra_view_names:
+            self.extra_encoders = nn.ModuleDict(
+                {
+                    name: ModalityEncoder(int(extra_view_dims[name]), dim_hid_features, dim_out_features, dropout=dropout)
+                    for name in self.extra_view_names
+                }
+            )
+            self.extra_projs = nn.ModuleDict(
+                {name: ProjectionHead(dim_out_features, 32) for name in self.extra_view_names}
+            )
+            self.attentionlayer = MultiModalGatedFusion(dim_out_features, 2 + len(self.extra_view_names))
+        else:
+            self.extra_encoders = None
+            self.extra_projs = None
+            self.attentionlayer = GatedFusion(dim_out_features)
         if self.n_batches > 1:
             self.decode_gcn_coord = CondBatchDecoder(
                 dim_out_features, dim_hid_features, dim_in_features, self.n_batches
@@ -522,17 +611,30 @@ class SAGEv2Model(nn.Module):
             return None
         return F.softmax(self.encode_gcn_coord.hop_logits.detach(), dim=0).cpu().tolist()
 
-    def forward(self, features, normalized_graphs, *, reconstruct=True, batch_ids=None):
+    def forward(self, features, normalized_graphs, *, reconstruct=True, batch_ids=None, extra_features=None):
         ng_c, ng_f, ng_comb = normalized_graphs
         emb_latent_coord = self.encode_gcn_coord(features, ng_c)
         emb_latent_feat = self.encode_gcn_feat(features, ng_f)
-        emb_latent_att, alpha = self.attentionlayer(emb_latent_coord, emb_latent_feat)
+        if self.extra_view_names:
+            extra_embs = {}
+            view_list = [emb_latent_coord, emb_latent_feat]
+            for name in self.extra_view_names:
+                z_ex = self.extra_encoders[name](extra_features[name])
+                extra_embs[name] = z_ex
+                view_list.append(z_ex)
+            emb_latent_att, alpha = self.attentionlayer(view_list)
+        else:
+            extra_embs = None
+            emb_latent_att, alpha = self.attentionlayer(emb_latent_coord, emb_latent_feat)
         results = {
             "emb_latent_att": emb_latent_att,
             "emb_latent_coord": emb_latent_coord,
             "emb_latent_feat": emb_latent_feat,
             "alpha": alpha,
         }
+        if extra_embs is not None:
+            for name, z_ex in extra_embs.items():
+                results[f"emb_latent_{name}"] = z_ex
         if reconstruct:
             results.update(
                 emb_recon_coord=self.decode_gcn_coord(emb_latent_coord, ng_c, batch_ids),
